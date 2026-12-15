@@ -20,28 +20,23 @@ successfully found/queued or confirmed to already exist.
 
 # Standard library imports
 import argparse  # For parsing command-line arguments
-import base64  # For encoding/decoding in Base64 (e.g., for AirDC++ auth)
+from datetime import datetime, timedelta, timezone  # For handling dates and times
+from difflib import SequenceMatcher  # For comparing normalized comic title similarity
+from enum import Enum  # For explicit download result statuses
 import json  # For file operations using JSON
 import logging  # For logging functionality
 import os  # For interacting with the operating system
+from pathlib import PurePosixPath  # For safely extracting filenames from AirDC++ paths
 import re  # For regular-expression parsing and validation of comic titles/issues
 import sys  # For interacting with the system (e.g., stdout for logging)
 import time  # For delays and timing
 import unicodedata  # For normalizing Unicode characters in comic titles
-from datetime import datetime, timedelta  # For handling dates and times
-from difflib import SequenceMatcher  # For comparing normalized comic title similarity
-from pathlib import PurePosixPath  # For safely extracting filenames from AirDC++ paths
 
 # Third-party imports
-import pandas as pd  # For data manipulation and analysis
-import requests  # For making HTTP requests
-import xlrd  # For reading Excel files (advanced options)
 from bs4 import BeautifulSoup  # For parsing HTML/XML
-from discord_webhook import (
-    DiscordWebhook,
-    DiscordEmbed,
-)  # For sending Discord notifications
 from dotenv import load_dotenv  # For loading environment variables from a .env file
+import requests  # For making HTTP requests
+import xlrd  # For reading Excel (.xls) files
 
 # --- CONFIGURATION START ---
 # Resolve all persistent/runtime paths relative to this script rather than the
@@ -50,9 +45,8 @@ from dotenv import load_dotenv  # For loading environment variables from a .env 
 # current working directory.
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 
-# Load environment variables from the .env file stored beside this script.
+# Path to the .env file stored beside this script (loaded in load_config() / main()).
 ENV_FILE = os.path.join(SCRIPT_DIR, ".env")
-load_dotenv(ENV_FILE)
 
 # Define log retention for the script's own log files
 LOG_RETENTION_DAYS = 56
@@ -60,27 +54,20 @@ LOG_RETENTION_DAYS = 56
 # Default LOG_LEVEL. This will be overridden by command-line argument if provided.
 DEFAULT_LOG_LEVEL = logging.INFO
 
-# Default qBittorrent connection details (can be overridden by command-line arguments or environment variables)
-# Prioritize environment variables, then command-line defaults
-# (These variables are not used by the comic grabber logic, but kept for consistency if part of a larger automation suite)
-DEFAULT_QB_HOST = os.getenv("QB_HOST", "http://localhost:8080")
-DEFAULT_QB_USER = os.getenv("QB_USER", "admin")
-DEFAULT_QB_PASSWORD = os.getenv("QB_PASSWORD", "adminadmin")
-
-# Discord Webhook URL for notifications (optional, prioritized from environment)
+# Runtime configuration values (populated by load_config() from environment / .env)
 DISCORD_WEBHOOK_URL = os.getenv("DISCORD_WEBHOOK_URL", "")
-
-# --- Comic Grabber Specific Configuration ---
 LCG_USERNAME = os.getenv("LCG_USERNAME")
 LCG_PASSWORD = os.getenv("LCG_PASSWORD")
-AIRDCPP_API_URL = os.getenv(
-    "AIRDCPP_API_URL"
-)  # Should be "http://127.0.0.1:5600/api/v1/"
+AIRDCPP_API_URL = os.getenv("AIRDCPP_API_URL")
 AIRDCPP_USERNAME = os.getenv("AIRDCPP_USERNAME")
 AIRDCPP_PASSWORD = os.getenv("AIRDCPP_PASSWORD")
-AIRDCPP_INSTANCE_ID = os.getenv(
-    "AIRDCPP_INSTANCE_ID"
-)  # Note: This is not currently used, dynamic instance IDs are preferred.
+
+# Maximum retry attempts before an unresolved comic is retired from retry_list.json.
+# Set MAX_RETRY_ATTEMPTS=0 in .env to disable automatic expiration.
+try:
+    MAX_RETRY_ATTEMPTS = int(os.getenv("MAX_RETRY_ATTEMPTS", "14"))
+except ValueError:
+    MAX_RETRY_ATTEMPTS = 14
 
 LOGIN_URL = "https://leagueofcomicgeeks.com/login"
 EXPORT_URL = "https://leagueofcomicgeeks.com/member/export_pulls"
@@ -100,40 +87,51 @@ RETRY_LIST_DB_FILE = os.path.join(
 # number and normalized series title match exactly.
 LATE_YEAR_ROLLOVER_START_MONTH = 10
 
-# Network timeout for Discord notifications. A notification failure must never
-# stall the comic-processing workflow indefinitely.
+# Network timeouts (seconds)
+LCG_REQUEST_TIMEOUT = 30
 DISCORD_REQUEST_TIMEOUT = 15
-# DOWNLOADED_TTHS_FILE = "downloaded_tths.json" # Removed - No longer needed
+
+# Discord embed limits
+DISCORD_MAX_TITLE_LENGTH = 256
+DISCORD_MAX_DESCRIPTION_LENGTH = 4096
 
 # User-Agent header to mimic a web browser
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 }
 
-# Global variable to store the Bearer token
+# Shared AirDC++ auth token and HTTP session
 AIRDCPP_AUTH_TOKEN = None
+_AIRDCPP_SESSION = None
 
-# Global set to store TTHs of downloaded comics for quick lookup
-# DOWNLOADED_TTHS = set() # Removed - No longer needed
+
+def load_config():
+    """Load environment variables from `.env` beside this script and refresh globals."""
+    global DISCORD_WEBHOOK_URL, LCG_USERNAME, LCG_PASSWORD
+    global AIRDCPP_API_URL, AIRDCPP_USERNAME, AIRDCPP_PASSWORD, MAX_RETRY_ATTEMPTS
+
+    load_dotenv(ENV_FILE)
+    DISCORD_WEBHOOK_URL = os.getenv("DISCORD_WEBHOOK_URL", "")
+    LCG_USERNAME = os.getenv("LCG_USERNAME")
+    LCG_PASSWORD = os.getenv("LCG_PASSWORD")
+    AIRDCPP_API_URL = os.getenv("AIRDCPP_API_URL")
+    AIRDCPP_USERNAME = os.getenv("AIRDCPP_USERNAME")
+    AIRDCPP_PASSWORD = os.getenv("AIRDCPP_PASSWORD")
+    try:
+        MAX_RETRY_ATTEMPTS = int(os.getenv("MAX_RETRY_ATTEMPTS", "14"))
+    except ValueError:
+        MAX_RETRY_ATTEMPTS = 14
+
 
 # --- CONFIGURATION END ---
 
 # --- LOGGING CONFIGURATION START ---
-# Create a logger instance
 logger = logging.getLogger(__name__)
-# Log level will be set dynamically based on CLI args in main()
-# logger.setLevel(LOG_LEVEL) # Removed from here
-
-# Create a formatter for log messages
 formatter = logging.Formatter(
     "%(asctime)s - %(levelname)s - %(message)s", datefmt="%Y-%m-%d %H:%M:%S"
 )
-
-# Console handler (outputs to stdout)
-console_handler = logging.StreamHandler(sys.stdout)
-# console_handler.setLevel(logging.INFO) # Level set dynamically in main()
-console_handler.setFormatter(formatter)
-logger.addHandler(console_handler)
+current_script_log_file_path = None
+file_handler = None
 
 
 def get_logs_dir():
@@ -143,8 +141,7 @@ def get_logs_dir():
     Returns:
         str: The absolute path to the logs directory.
     """
-    script_dir = os.path.dirname(os.path.abspath(__file__))
-    logs_dir = os.path.join(script_dir, "logs")
+    logs_dir = os.path.join(SCRIPT_DIR, "logs")
     os.makedirs(logs_dir, exist_ok=True)
     return logs_dir
 
@@ -161,6 +158,47 @@ def get_current_run_log_file_path():
     return os.path.join(
         logs_dir, f"comic_grabber_bot_{timestamp}.log"
     )  # Unified log file name for this script
+
+
+def configure_logging(log_level=DEFAULT_LOG_LEVEL):
+    """
+    Configure console and file logging for a script run.
+
+    Called from `main()` rather than at import time so importing this module
+    (e.g. in unit tests) does not create log files on disk.
+    """
+    global current_script_log_file_path, file_handler
+
+    # Clear existing handlers if re-configured
+    for existing in list(logger.handlers):
+        logger.removeHandler(existing)
+        try:
+            existing.close()
+        except Exception:
+            pass
+
+    logger.setLevel(log_level)
+
+    console_handler = logging.StreamHandler(sys.stdout)
+    console_handler.setLevel(log_level)
+    console_handler.setFormatter(formatter)
+    logger.addHandler(console_handler)
+
+    current_script_log_file_path = get_current_run_log_file_path()
+    file_handler = None
+    try:
+        file_handler = logging.FileHandler(current_script_log_file_path)
+        file_handler.setLevel(log_level)
+        file_handler.setFormatter(formatter)
+        logger.addHandler(file_handler)
+        logger.info(f"Logging current run to: {current_script_log_file_path}")
+    except Exception as e:
+        logger.error(
+            f"Failed to set up file logger at {current_script_log_file_path}: {e}"
+        )
+        logger.warning(
+            "Continuing with console-only logging due to file logging error."
+        )
 
 
 def cleanup_old_logs():
@@ -195,25 +233,38 @@ def cleanup_old_logs():
                 )
 
 
-# Get the log file path for the current run
-current_script_log_file_path = get_current_run_log_file_path()
-
-# File handler (outputs to a file)
-file_handler = None  # Initialize to None
-try:
-    file_handler = logging.FileHandler(current_script_log_file_path)
-    # file_handler.setLevel(LOG_LEVEL) # Level set dynamically in main()
-    file_handler.setFormatter(formatter)
-    logger.addHandler(file_handler)
-    logger.info(f"Logging current run to: {current_script_log_file_path}")
-except Exception as e:
-    logger.error(f"Failed to set up file logger at {current_script_log_file_path}: {e}")
-    logger.warning("Continuing with console-only logging due to file logging error.")
-
 # --- LOGGING CONFIGURATION END ---
 
 
-# --- Helper Functions (Discord Notifications) ---
+# --- Helper Functions (JSON Persistence & Discord Notifications) ---
+
+
+def atomic_write_json(file_path, data):
+    """
+    Atomically write JSON data to `file_path` using a temporary file and `os.replace()`.
+    """
+    temp_path = f"{file_path}.tmp"
+    try:
+        with open(temp_path, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=4, ensure_ascii=False)
+        os.replace(temp_path, file_path)
+    finally:
+        if os.path.exists(temp_path):
+            try:
+                os.remove(temp_path)
+            except OSError:
+                pass
+
+
+def _truncate_text(text, max_length):
+    """Truncate text to fit Discord embed limits without raising HTTP 400."""
+    if text is None:
+        return ""
+    text = str(text)
+    if len(text) <= max_length:
+        return text
+    suffix = "\n... (truncated)" if max_length > 20 else "..."
+    return text[: max_length - len(suffix)] + suffix
 
 
 def send_discord_notification(
@@ -221,8 +272,8 @@ def send_discord_notification(
     title: str,
     description: str,
     color: int,
-    fields: list = None,
-    log_file_path: str = None,
+    fields: list | None = None,
+    log_file_path: str | None = None,
     is_dry_run: bool = False,
 ):
     """
@@ -252,79 +303,99 @@ def send_discord_notification(
     payload = {
         "embeds": [
             {
-                "title": title,
-                "description": description,
+                "title": _truncate_text(title, DISCORD_MAX_TITLE_LENGTH),
+                "description": _truncate_text(
+                    description, DISCORD_MAX_DESCRIPTION_LENGTH
+                ),
                 "color": color,
-                "timestamp": datetime.now().isoformat(),
+                "timestamp": datetime.now(timezone.utc).isoformat(),
                 "fields": fields if fields else [],
                 "footer": {"text": "Comic Grabber Bot"},
             }
         ]
     }
 
-    files = {}
-    if log_file_path and os.path.exists(log_file_path):
+    has_file = bool(log_file_path and os.path.exists(log_file_path))
+    logger.debug(f"Attempting to send Discord notification: '{title}'")
+
+    max_attempts = 3
+    for attempt in range(max_attempts):
+        file_handle = None
         try:
-            files = {
-                "file": (
-                    os.path.basename(log_file_path),
-                    open(log_file_path, "rb"),
-                    "text/plain",
+            if has_file:
+                try:
+                    file_handle = open(log_file_path, "rb")
+                    files = {
+                        "file": (
+                            os.path.basename(log_file_path),
+                            file_handle,
+                            "text/plain",
+                        )
+                    }
+                    # Discord expects raw JSON in the `payload_json` multipart field.
+                    response = requests.post(
+                        webhook_url,
+                        data={"payload_json": json.dumps(payload)},
+                        files=files,
+                        timeout=DISCORD_REQUEST_TIMEOUT,
+                    )
+                except OSError as e:
+                    logger.error(f"Failed to open log file for Discord upload: {e}")
+                    has_file = False
+                    response = requests.post(
+                        webhook_url,
+                        json=payload,
+                        timeout=DISCORD_REQUEST_TIMEOUT,
+                    )
+            else:
+                response = requests.post(
+                    webhook_url,
+                    json=payload,
+                    timeout=DISCORD_REQUEST_TIMEOUT,
                 )
-            }
+
+            if response.status_code == 429 and attempt < max_attempts - 1:
+                try:
+                    retry_after = float(response.headers.get("Retry-After", "2"))
+                except ValueError:
+                    retry_after = 2.0
+                sleep_seconds = min(max(retry_after, 0.5), 10.0)
+                logger.warning(
+                    f"Discord rate limited (429). Retrying in {sleep_seconds:.1f}s..."
+                )
+                time.sleep(sleep_seconds)
+                continue
+
+            response.raise_for_status()  # Raise an exception for HTTP errors (4xx or 5xx)
+            logger.info("Successfully sent Discord notification.")
+            return
+
+        except requests.exceptions.HTTPError as errh:
+            response_text = (
+                errh.response.text if errh.response is not None else "No response body"
+            )
+            logger.error(f"Discord HTTP Error: {errh} - {response_text}")
+            return
+        except requests.exceptions.ConnectionError as errc:
+            logger.error(f"Discord Connection Error: {errc}")
+            return
+        except requests.exceptions.Timeout as errt:
+            logger.error(
+                f"Discord Timeout Error after {DISCORD_REQUEST_TIMEOUT} seconds: {errt}"
+            )
+            return
+        except requests.exceptions.RequestException as err:
+            logger.error(f"Discord Request Error: {err}")
+            return
         except Exception as e:
-            logger.error(f"Failed to open log file for Discord upload: {e}")
-            log_file_path = None  # Don't try to send file if opening failed
-
-    logger.debug(f"Attempting to send Discord notification to: {webhook_url}")
-
-    # Initialize response explicitly so later error handling can never reference an
-    # unassigned local variable if requests.post() itself fails before returning.
-    response = None
-
-    try:
-        if files:
-            # When sending files, the payload must be sent as a separate
-            # 'payload_json' part. requests handles the multipart Content-Type.
-            response = requests.post(
-                webhook_url,
-                data={"payload_json": requests.utils.quote(json.dumps(payload))},
-                files=files,
-                timeout=DISCORD_REQUEST_TIMEOUT,
+            logger.error(
+                f"An unexpected error occurred while sending Discord notification: {e}",
+                exc_info=True,
             )
-        else:
-            response = requests.post(
-                webhook_url,
-                json=payload,
-                timeout=DISCORD_REQUEST_TIMEOUT,
-            )
-
-        response.raise_for_status()  # Raise an exception for HTTP errors (4xx or 5xx)
-        logger.info("Successfully sent Discord notification.")
-
-    except requests.exceptions.HTTPError as errh:
-        response_text = (
-            errh.response.text if errh.response is not None else "No response body"
-        )
-        logger.error(f"Discord HTTP Error: {errh} - {response_text}")
-    except requests.exceptions.ConnectionError as errc:
-        logger.error(f"Discord Connection Error: {errc}")
-    except requests.exceptions.Timeout as errt:
-        logger.error(
-            f"Discord Timeout Error after {DISCORD_REQUEST_TIMEOUT} seconds: {errt}"
-        )
-    except requests.exceptions.RequestException as err:
-        logger.error(f"Discord Request Error: {err}")
-    except Exception as e:
-        logger.error(
-            f"An unexpected error occurred while sending Discord notification: {e}",
-            exc_info=True,
-        )
-    finally:
-        if (
-            "file" in files and files["file"] and files["file"][1]
-        ):  # Check if file was opened before trying to close
-            files["file"][1].close()  # Ensure file handle is closed
+            return
+        finally:
+            if file_handle is not None:
+                file_handle.close()
 
 
 # --- League of Comic Geeks Interaction ---
@@ -347,73 +418,88 @@ def login_and_download_pull_list():
         )
         return None
 
-    session = requests.Session()
-    session.headers.update(HEADERS)
-
     try:
-        logger.debug(f"Fetching login page from {LOGIN_URL}...")
-        login_page_response = session.get(LOGIN_URL)
-        login_page_response.raise_for_status()
+        with requests.Session() as session:
+            session.headers.update(HEADERS)
 
-        soup = BeautifulSoup(login_page_response.text, "html.parser")
-        csrf_token_tag = soup.find("input", {"name": "ci_csrf_token"})
-
-        if csrf_token_tag and "value" in csrf_token_tag.attrs:
-            csrf_token = csrf_token_tag["value"]
-            logger.debug(f"Extracted CSRF token.")
-        else:
-            logger.error("CSRF token not found. Website structure might have changed.")
-            send_discord_notification(
-                webhook_url=DISCORD_WEBHOOK_URL,
-                title="Error: LCG CSRF Token",
-                description="LCG CSRF token not found during login. Website structure might have changed.",
-                color=0xFF0000,
+            logger.debug(f"Fetching login page from {LOGIN_URL}...")
+            login_page_response = session.get(
+                LOGIN_URL, timeout=LCG_REQUEST_TIMEOUT
             )
-            return None
+            login_page_response.raise_for_status()
 
-        payload = {
-            "username": LCG_USERNAME,
-            "password": LCG_PASSWORD,
-            "ci_csrf_token": csrf_token,
-            "submit": "Continue »",
-        }
+            soup = BeautifulSoup(login_page_response.text, "html.parser")
+            csrf_token_tag = soup.find("input", {"name": "ci_csrf_token"})
 
-        logger.debug(f"Attempting to log in to {LOGIN_URL}...")
-        login_response = session.post(LOGIN_URL, data=payload, allow_redirects=True)
-        login_response.raise_for_status()
-
-        if "My Comics" in login_response.text or "member" in login_response.url:
-            logger.info("Successfully logged in to League of Comic Geeks!")
-            time.sleep(2)
-
-            logger.debug(f"Attempting to download Excel file from {EXPORT_URL}...")
-            excel_response = session.get(EXPORT_URL, stream=True)
-            excel_response.raise_for_status()
-
-            if excel_response.status_code == 200:
-                os.makedirs(os.path.dirname(OUTPUT_FILENAME) or ".", exist_ok=True)
-                with open(OUTPUT_FILENAME, "wb") as f:
-                    for chunk in excel_response.iter_content(chunk_size=8192):
-                        f.write(chunk)
-                logger.info(f"Excel file downloaded successfully to {OUTPUT_FILENAME}")
-                return OUTPUT_FILENAME
+            if csrf_token_tag and "value" in csrf_token_tag.attrs:
+                csrf_token = csrf_token_tag["value"]
+                logger.debug("Extracted CSRF token.")
             else:
+                logger.error(
+                    "CSRF token not found. Website structure might have changed."
+                )
                 send_discord_notification(
                     webhook_url=DISCORD_WEBHOOK_URL,
-                    title="Error: Excel Download Failed",
-                    description=f"Failed to download Excel file from LCG. Status code: {excel_response.status_code}",
+                    title="Error: LCG CSRF Token",
+                    description="LCG CSRF token not found during login. Website structure might have changed.",
                     color=0xFF0000,
                 )
                 return None
-        else:
-            logger.error("Login failed. Check LCG username/password.")
-            send_discord_notification(
-                webhook_url=DISCORD_WEBHOOK_URL,
-                title="Error: LCG Login Failed",
-                description="LCG login failed. Check username/password.",
-                color=0xFF0000,
+
+            payload = {
+                "username": LCG_USERNAME,
+                "password": LCG_PASSWORD,
+                "ci_csrf_token": csrf_token,
+                "submit": "Continue »",
+            }
+
+            logger.debug(f"Attempting to log in to {LOGIN_URL}...")
+            login_response = session.post(
+                LOGIN_URL,
+                data=payload,
+                allow_redirects=True,
+                timeout=LCG_REQUEST_TIMEOUT,
             )
-            return None
+            login_response.raise_for_status()
+
+            if "My Comics" in login_response.text or "member" in login_response.url:
+                logger.info("Successfully logged in to League of Comic Geeks!")
+                time.sleep(2)
+
+                logger.debug(f"Attempting to download Excel file from {EXPORT_URL}...")
+                excel_response = session.get(
+                    EXPORT_URL, stream=True, timeout=LCG_REQUEST_TIMEOUT
+                )
+                excel_response.raise_for_status()
+
+                if excel_response.status_code == 200:
+                    os.makedirs(
+                        os.path.dirname(OUTPUT_FILENAME) or ".", exist_ok=True
+                    )
+                    with open(OUTPUT_FILENAME, "wb") as f:
+                        for chunk in excel_response.iter_content(chunk_size=8192):
+                            f.write(chunk)
+                    logger.info(
+                        f"Excel file downloaded successfully to {OUTPUT_FILENAME}"
+                    )
+                    return OUTPUT_FILENAME
+                else:
+                    send_discord_notification(
+                        webhook_url=DISCORD_WEBHOOK_URL,
+                        title="Error: Excel Download Failed",
+                        description=f"Failed to download Excel file from LCG. Status code: {excel_response.status_code}",
+                        color=0xFF0000,
+                    )
+                    return None
+            else:
+                logger.error("Login failed. Check LCG username/password.")
+                send_discord_notification(
+                    webhook_url=DISCORD_WEBHOOK_URL,
+                    title="Error: LCG Login Failed",
+                    description="LCG login failed. Check username/password.",
+                    color=0xFF0000,
+                )
+                return None
 
     except requests.exceptions.RequestException as e:
         logger.error(f"A network or HTTP error occurred during LCG interaction: {e}")
@@ -437,16 +523,38 @@ def login_and_download_pull_list():
         return None
 
 
-def update_json_pull_list_from_excel(excel_file_path):
+def _parse_excel_release_date(cell, datemode):
+    """Parse an xlrd cell into a `datetime.date`, or return None if unparseable."""
+    if cell.ctype == xlrd.XL_CELL_EMPTY:
+        return None
+    if cell.ctype == xlrd.XL_CELL_DATE:
+        return xlrd.xldate_as_datetime(cell.value, datemode).date()
+
+    raw_str = str(cell.value).strip()
+    if not raw_str:
+        return None
+
+    for date_format in ("%Y-%m-%d", "%m/%d/%Y", "%Y-%m-%d %H:%M:%S"):
+        try:
+            return datetime.strptime(raw_str, date_format).date()
+        except ValueError:
+            continue
+    return None
+
+
+def update_json_pull_list_from_excel(excel_file_path, is_dry_run=False):
     """
     Parses the Excel file (Pulls sheet, Comic and Release columns)
-    and updates the JSON pull list file with future releases.
+    and updates the JSON pull list file with current and future releases.
 
     Args:
         excel_file_path (str): The path to the downloaded Excel pull list file.
+        is_dry_run (bool, optional): If True, parse and validate the Excel file
+            without overwriting `pull_list.json` on disk.
 
     Returns:
-        bool: True if the JSON pull list was successfully updated, False otherwise.
+        bool: True if the JSON pull list was successfully updated (or validated in
+            dry-run mode), False otherwise.
     """
     if not os.path.exists(excel_file_path):
         logger.error(f"Error: Excel file not found at {excel_file_path}")
@@ -455,13 +563,13 @@ def update_json_pull_list_from_excel(excel_file_path):
             title="Error: Excel File Not Found",
             description=f"Excel pull list file not found at {excel_file_path}. Cannot update JSON.",
             color=0xFF0000,
+            is_dry_run=is_dry_run,
         )
         return False
 
     logger.info(
         f"Processing Excel file '{excel_file_path}' to update JSON pull list..."
     )
-    df = None
     try:
         logger.debug(
             "Attempting to parse Excel file with xlrd (for .xls format), ignoring corruption..."
@@ -469,7 +577,7 @@ def update_json_pull_list_from_excel(excel_file_path):
         workbook = xlrd.open_workbook_xls(
             excel_file_path, ignore_workbook_corruption=True
         )
-        df = pd.read_excel(workbook, sheet_name="Pulls", engine="xlrd")
+        sheet = workbook.sheet_by_name("Pulls")
     except Exception as e:
         logger.critical(f"Error reading Excel file or 'Pulls' sheet: {e}.")
         send_discord_notification(
@@ -477,19 +585,15 @@ def update_json_pull_list_from_excel(excel_file_path):
             title="Critical Error: Excel Read Failure",
             description=f"Could not read Excel file or 'Pulls' sheet from '{excel_file_path}'. Details: {e}",
             color=0xFF0000,
+            is_dry_run=is_dry_run,
         )
         return False
 
-    if df is None:
-        send_discord_notification(
-            webhook_url=DISCORD_WEBHOOK_URL,
-            title="Error: Excel Data Load Failed",
-            description=f"Failed to load Excel data from '{excel_file_path}'.",
-            color=0xFF0000,
-        )
+    if sheet.nrows == 0:
+        logger.error("Error: Excel 'Pulls' sheet is empty.")
         return False
 
-    detected_columns = df.columns.tolist()
+    detected_columns = [str(sheet.cell_value(0, col)).strip() for col in range(sheet.ncols)]
     logger.debug(f"Excel file columns detected: {detected_columns}")
 
     if "Comic" not in detected_columns or "Release" not in detected_columns:
@@ -501,8 +605,12 @@ def update_json_pull_list_from_excel(excel_file_path):
             title="Error: Missing Excel Columns",
             description="Excel 'Pulls' sheet missing 'Comic' or 'Release' column. Cannot update JSON.",
             color=0xFF0000,
+            is_dry_run=is_dry_run,
         )
         return False
+
+    comic_col = detected_columns.index("Comic")
+    release_col = detected_columns.index("Release")
 
     # Initialize a new map to store comics. This effectively "clears" previous data
     # as we will only populate this with data from the current Excel file.
@@ -510,45 +618,33 @@ def update_json_pull_list_from_excel(excel_file_path):
     comics_added_or_updated = 0
     today = datetime.now().date()
 
-    for index, row in df.iterrows():
+    for row_idx in range(1, sheet.nrows):
         try:
-            comic_name_raw = row.get("Comic")
-            release_date_raw = row.get("Release")
+            comic_cell = sheet.cell(row_idx, comic_col)
+            release_cell = sheet.cell(row_idx, release_col)
 
-            if pd.isna(comic_name_raw) or pd.isna(release_date_raw):
+            if (
+                comic_cell.ctype == xlrd.XL_CELL_EMPTY
+                or release_cell.ctype == xlrd.XL_CELL_EMPTY
+            ):
                 logger.debug(
-                    f"Skipping row {index}: Missing comic name or release date."
+                    f"Skipping row {row_idx}: Missing comic name or release date."
                 )
                 continue
 
-            comic_name = (
-                str(comic_name_raw).replace("#", "").replace(":", "").strip()
-            )  # Remove '#' and ':' from comic name
-            release_date = None
+            # Strip '#' and replace ':' with space, then collapse extra whitespace
+            comic_name = " ".join(
+                str(comic_cell.value).replace("#", "").replace(":", " ").split()
+            )
+            if not comic_name:
+                continue
 
-            if isinstance(release_date_raw, datetime):
-                release_date = release_date_raw.date()
-            else:
-                try:
-                    release_date = datetime.strptime(
-                        str(release_date_raw), "%Y-%m-%d"
-                    ).date()
-                    logger.debug(
-                        f"Parsed date '{release_date_raw}' as %Y-%m-%d for '{comic_name}'."
-                    )
-                except ValueError:
-                    try:
-                        release_date = datetime.strptime(
-                            str(release_date_raw), "%m/%d/%Y"
-                        ).date()
-                        logger.debug(
-                            f"Parsed date '{release_date_raw}' as %m/%d/%Y for '{comic_name}'."
-                        )
-                    except ValueError:
-                        logger.warning(
-                            f"Warning: Could not parse release date '{release_date_raw}' for comic '{comic_name}'. Skipping."
-                        )
-                        continue  # Skip this comic if date can't be parsed
+            release_date = _parse_excel_release_date(release_cell, workbook.datemode)
+            if release_date is None:
+                logger.warning(
+                    f"Warning: Could not parse release date '{release_cell.value}' for comic '{comic_name}'. Skipping."
+                )
+                continue
 
             comic_data = {
                 "comic_name": comic_name,
@@ -568,29 +664,29 @@ def update_json_pull_list_from_excel(excel_file_path):
                         f"Updating existing comic in JSON: {comic_name} ({comic_data['release_date']})"
                     )
                 new_comics_map[key] = comic_data  # Add or update
-            # No need to explicitly remove past comics, as new_comics_map starts empty
-            # and only future/today's comics are added.
 
         except Exception as e:
             logger.warning(
-                f"Warning: Could not process row {index} for JSON update. Error: {e}. Row data: {row.to_dict()}"
+                f"Warning: Could not process row {row_idx} for JSON update. Error: {e}."
             )
 
-    # Convert new map back to list
+    # Convert new map back to list and sort by 'release_date'
     updated_comics_list = list(new_comics_map.values())
+    updated_comics_list.sort(key=lambda comic: (comic["release_date"], comic["comic_name"]))
 
-    # Sort the list by 'release_date'
-    updated_comics_list.sort(key=lambda comic: comic["release_date"])
+    if is_dry_run:
+        logger.info(
+            f"[DRY RUN] Would update {PULL_LIST_DB_FILE} with {len(updated_comics_list)} comic(s)."
+        )
+        return True
 
     try:
-        # Writing mode 'w' truncates the file if it exists or creates a new one.
-        with open(PULL_LIST_DB_FILE, "w", encoding="utf-8") as f:
-            json.dump(updated_comics_list, f, indent=4, ensure_ascii=False)
+        atomic_write_json(PULL_LIST_DB_FILE, updated_comics_list)
         logger.info(
             f"Successfully updated/added {comics_added_or_updated} comics to {PULL_LIST_DB_FILE}."
         )
         return True
-    except IOError as e:
+    except OSError as e:
         logger.error(f"Error writing to {PULL_LIST_DB_FILE}: {e}")
         send_discord_notification(
             webhook_url=DISCORD_WEBHOOK_URL,
@@ -718,14 +814,8 @@ def save_retry_list(retry_list, is_dry_run=False):
         )
     )
 
-    temp_path = f"{RETRY_LIST_DB_FILE}.tmp"
     try:
-        with open(temp_path, "w", encoding="utf-8") as f:
-            json.dump(retry_list, f, indent=4, ensure_ascii=False)
-
-        # os.replace() is atomic on the same filesystem and prevents a partially
-        # written retry database if the process is interrupted during the write.
-        os.replace(temp_path, RETRY_LIST_DB_FILE)
+        atomic_write_json(RETRY_LIST_DB_FILE, retry_list)
         logger.info(
             f"Retry list saved: {len(retry_list)} pending comic(s) in "
             f"{RETRY_LIST_DB_FILE}."
@@ -740,14 +830,6 @@ def save_retry_list(retry_list, is_dry_run=False):
             color=0xFF0000,
         )
         return False
-    finally:
-        # If the atomic replacement failed before completion, remove the temporary
-        # file so stale `.tmp` files do not accumulate.
-        if os.path.exists(temp_path):
-            try:
-                os.remove(temp_path)
-            except OSError:
-                pass
 
 
 def add_or_update_retry(retry_list, comic, failure_reason, is_dry_run=False):
@@ -782,7 +864,32 @@ def add_or_update_retry(retry_list, comic, failure_reason, is_dry_run=False):
 
     for entry in retry_list:
         if _retry_key(entry.get("comic_name"), entry.get("release_date")) == key:
-            entry["retry_count"] = int(entry.get("retry_count", 0)) + 1
+            new_retry_count = int(entry.get("retry_count", 0)) + 1
+            if MAX_RETRY_ATTEMPTS > 0 and new_retry_count >= MAX_RETRY_ATTEMPTS:
+                logger.warning(
+                    f"Retiring {comic_name} ({key[1]}) from retry list after "
+                    f"{new_retry_count} failed attempt(s). Last reason: {failure_reason}"
+                )
+                retry_list[:] = [
+                    item
+                    for item in retry_list
+                    if _retry_key(item.get("comic_name"), item.get("release_date"))
+                    != key
+                ]
+                send_discord_notification(
+                    webhook_url=DISCORD_WEBHOOK_URL,
+                    title="Comic Retired from Retry Queue",
+                    description=(
+                        f"**{comic_name}** ({key[1]}) reached the maximum of "
+                        f"{MAX_RETRY_ATTEMPTS} retry attempts and was removed from "
+                        f"`retry_list.json`.\nLast failure: {failure_reason}"
+                    ),
+                    color=0xFF8C00,
+                    is_dry_run=is_dry_run,
+                )
+                return save_retry_list(retry_list)
+
+            entry["retry_count"] = new_retry_count
             entry["last_attempt_at"] = now_string
             entry["last_failure_reason"] = failure_reason
             logger.info(
@@ -930,7 +1037,6 @@ def build_comics_to_process(pull_list, retry_list, today_date, include_today_rel
             key = _retry_key(comic_name, release_date_obj)
             comics_map[key] = {
                 "series_name": comic_name,
-                "issue_number": None,
                 "release_date": release_date_obj,
                 "source": "release",
             }
@@ -956,7 +1062,6 @@ def build_comics_to_process(pull_list, retry_list, today_date, include_today_rel
         else:
             comics_map[key] = {
                 "series_name": comic_name,
-                "issue_number": None,
                 "release_date": release_date_obj,
                 "source": "retry",
             }
@@ -967,22 +1072,47 @@ def build_comics_to_process(pull_list, retry_list, today_date, include_today_rel
 # --- AirDC++ Interaction ---
 
 
-def get_bearer_token(is_dry_run=False):
+class DownloadStatus(Enum):
+    """Explicit outcome returned by `download_airdcpp()`."""
+
+    QUEUED = "queued"
+    SKIPPED = "skipped"
+    FAILED = "failed"
+
+
+def _get_airdcpp_base_url():
+    """Return `AIRDCPP_API_URL` normalized with a single trailing slash, or None."""
+    if not AIRDCPP_API_URL:
+        return None
+    return AIRDCPP_API_URL.rstrip("/") + "/"
+
+
+def _get_airdcpp_session():
+    """Return a shared `requests.Session` for AirDC++ API calls."""
+    global _AIRDCPP_SESSION
+    if _AIRDCPP_SESSION is None:
+        _AIRDCPP_SESSION = requests.Session()
+    return _AIRDCPP_SESSION
+
+
+def get_bearer_token(is_dry_run=False, force_refresh=False):
     """
     Obtains a Bearer token from the AirDC++ API for authentication.
 
     Args:
         is_dry_run (bool, optional): If True, indicates a dry run, affecting notifications. Defaults to False.
+        force_refresh (bool, optional): If True, ignores any cached token and re-authenticates.
 
     Returns:
         str or None: The Bearer token string if successful, otherwise None.
     """
     global AIRDCPP_AUTH_TOKEN
-    if AIRDCPP_AUTH_TOKEN:  # Reuse token if already obtained
+    if AIRDCPP_AUTH_TOKEN and not force_refresh:  # Reuse token if already obtained
         logger.debug("Reusing existing AirDC++ Bearer token.")
         return AIRDCPP_AUTH_TOKEN
 
-    if not AIRDCPP_API_URL or not AIRDCPP_USERNAME or not AIRDCPP_PASSWORD:
+    base_url = _get_airdcpp_base_url()
+    if not base_url or not AIRDCPP_USERNAME or not AIRDCPP_PASSWORD:
         send_discord_notification(
             webhook_url=DISCORD_WEBHOOK_URL,
             title="Error: AirDC++ Credentials Missing",
@@ -992,7 +1122,7 @@ def get_bearer_token(is_dry_run=False):
         )
         return None
 
-    auth_endpoint = f"{AIRDCPP_API_URL}sessions/authorize"
+    auth_endpoint = f"{base_url}sessions/authorize"
     auth_data = {
         "username": AIRDCPP_USERNAME,
         "password": AIRDCPP_PASSWORD,
@@ -1001,7 +1131,7 @@ def get_bearer_token(is_dry_run=False):
 
     logger.debug(f"Attempting to obtain Bearer token from {auth_endpoint}...")
     try:
-        response = requests.post(auth_endpoint, json=auth_data, timeout=10)
+        response = _get_airdcpp_session().post(auth_endpoint, json=auth_data, timeout=10)
         response.raise_for_status()
         auth_response = response.json()
 
@@ -1020,11 +1150,11 @@ def get_bearer_token(is_dry_run=False):
             )
             return None
     except requests.exceptions.Timeout:
-        logger.warning(f"AirDC++ token authorization timed out.")
+        logger.warning("AirDC++ token authorization timed out.")
         send_discord_notification(
             webhook_url=DISCORD_WEBHOOK_URL,
             title="Warning: AirDC++ Timeout",
-            description=f"AirDC++ token authorization timed out.",
+            description="AirDC++ token authorization timed out.",
             color=0xFF8C00,
             is_dry_run=is_dry_run,
         )
@@ -1041,20 +1171,71 @@ def get_bearer_token(is_dry_run=False):
         return None
 
 
-def get_airdcpp_auth_headers(is_dry_run=False):
+def get_airdcpp_auth_headers(is_dry_run=False, force_refresh=False):
     """
     Returns authentication headers for AirDC++ API using the Bearer token.
 
     Args:
         is_dry_run (bool, optional): If True, indicates a dry run, affecting token acquisition notifications. Defaults to False.
+        force_refresh (bool, optional): If True, forces a fresh token before returning headers.
 
     Returns:
         dict: A dictionary containing the Authorization header, or an empty dictionary if authentication fails.
     """
-    token = get_bearer_token(is_dry_run)
+    token = get_bearer_token(is_dry_run=is_dry_run, force_refresh=force_refresh)
     if token:
         return {"Authorization": f"Bearer {token}"}
     return {}
+
+
+def _airdcpp_request(method, endpoint, is_dry_run=False, **kwargs):
+    """
+    Execute an authenticated AirDC++ API request via the shared session.
+
+    Automatically refreshes the Bearer token once if AirDC++ responds with HTTP 401.
+    """
+    headers = get_airdcpp_auth_headers(is_dry_run=is_dry_run)
+    if not headers:
+        return None
+
+    session = _get_airdcpp_session()
+    response = session.request(method, endpoint, headers=headers, **kwargs)
+    if response.status_code == 401:
+        logger.warning("AirDC++ returned 401 Unauthorized. Refreshing Bearer token...")
+        headers = get_airdcpp_auth_headers(is_dry_run=is_dry_run, force_refresh=True)
+        if not headers:
+            return response
+        response = session.request(method, endpoint, headers=headers, **kwargs)
+    return response
+
+
+def _delete_search_instance(session_search_id, is_dry_run=False):
+    """Best-effort cleanup of a temporary AirDC++ search instance."""
+    base_url = _get_airdcpp_base_url()
+    if not base_url or not session_search_id:
+        return
+    try:
+        response = _airdcpp_request(
+            "DELETE",
+            f"{base_url}search/{session_search_id}",
+            is_dry_run=is_dry_run,
+            timeout=10,
+        )
+        if response is not None and response.ok:
+            logger.debug(f"  Cleaned up AirDC++ search instance {session_search_id}.")
+    except requests.exceptions.RequestException as e:
+        logger.debug(
+            f"  Could not delete AirDC++ search instance {session_search_id}: {e}"
+        )
+
+
+def is_late_year_rollover_eligible(release_date, expected_year):
+    """Return True if an October-December release may legitimately carry `expected_year + 1`."""
+    return (
+        release_date is not None
+        and release_date.year == expected_year
+        and release_date.month >= LATE_YEAR_ROLLOVER_START_MONTH
+    )
 
 ISSUE_PATTERN = r"\d+(?:\.\d+)?[A-Za-z]*"
 
@@ -1108,38 +1289,43 @@ def parse_requested_comic(comic_name):
     """
     Split an LCG comic name into series title and issue number.
 
-    "Absolute Flash 19"
-        -> ("Absolute Flash", "19")
-
-    "X-Men 37"
-        -> ("X-Men", "37")
+    Supports both numbered issues and unnumbered one-shots/specials:
+        "Absolute Flash 19" -> {"title": "Absolute Flash", "issue": "19"}
+        "X-Men 37" -> {"title": "X-Men", "issue": "37"}
+        "Batman The Long Halloween Special" -> {"title": "Batman The Long Halloween Special", "issue": None}
     """
+    cleaned = str(comic_name).strip() if comic_name is not None else ""
+    if not cleaned:
+        return None
+
     match = re.match(
         rf"^(?P<title>.+?)\s+#?(?P<issue>{ISSUE_PATTERN})\s*$",
-        comic_name,
+        cleaned,
         re.IGNORECASE,
     )
 
-    if not match:
-        return None
+    if match:
+        return {
+            "title": match.group("title").strip(),
+            "issue": normalize_issue(match.group("issue")),
+        }
 
+    # Unnumbered one-shot / special / graphic novel
     return {
-        "title": match.group("title").strip(),
-        "issue": normalize_issue(match.group("issue")),
+        "title": cleaned,
+        "issue": None,
     }
 
 
 def parse_result_filename(path):
     """
-    Parse common scene/comic filenames.
+    Parse common scene/comic filenames (both numbered issues and unnumbered one-shots).
 
-    Example:
-
-    Absolute Flash 018 (2026) (Digital) (F) (Shan-Empire).cbz
-
-        title = Absolute Flash
-        issue = 18
-        year  = 2026
+    Examples:
+        "Absolute Flash 018 (2026) (Digital) (F) (Shan-Empire).cbz"
+            -> {"title": "Absolute Flash", "issue": "18", "year": 2026}
+        "Batman The Long Halloween Special (2026) (Digital).cbz"
+            -> {"title": "Batman The Long Halloween Special", "issue": None, "year": 2026}
     """
     filename = PurePosixPath(path).stem
 
@@ -1150,14 +1336,26 @@ def parse_result_filename(path):
         re.IGNORECASE,
     )
 
-    if not match:
-        return None
+    if match:
+        return {
+            "title": match.group("title").strip(),
+            "issue": normalize_issue(match.group("issue")),
+            "year": int(match.group("year")),
+        }
 
-    return {
-        "title": match.group("title").strip(),
-        "issue": normalize_issue(match.group("issue")),
-        "year": int(match.group("year")),
-    }
+    oneshot_match = re.match(
+        r"^(?P<title>.+?)\s*\((?P<year>(?:19|20)\d{2})\)",
+        filename,
+        re.IGNORECASE,
+    )
+    if oneshot_match:
+        return {
+            "title": oneshot_match.group("title").strip(),
+            "issue": None,
+            "year": int(oneshot_match.group("year")),
+        }
+
+    return None
 
 
 def validate_comic_result(
@@ -1176,7 +1374,8 @@ def validate_comic_result(
     only when both the issue number and normalized series title match exactly.
 
     Args:
-        comic_name (str): Requested comic title including the issue number.
+        comic_name (str): Requested comic title including the issue number (or
+            one-shot title without an issue number).
         result_path (str): Candidate AirDC++ file path.
         expected_year (int): Calendar year of the actual release date.
         release_date (date, optional): Actual comic release date. Supplying this
@@ -1196,7 +1395,7 @@ def validate_comic_result(
     if candidate is None:
         return None, "Unable to parse candidate filename"
 
-    # HARD GATE #1: issue number must always match exactly.
+    # HARD GATE #1: issue number must always match exactly (None == None for one-shots).
     if candidate["issue"] != requested["issue"]:
         return (
             None,
@@ -1210,11 +1409,7 @@ def validate_comic_result(
     # Determine whether this request is eligible for the narrow cover-date
     # rollover exception. October-December releases may legitimately appear as
     # the following year in publisher/distributor filenames.
-    late_year_release = (
-        release_date is not None
-        and release_date.year == expected_year
-        and release_date.month >= LATE_YEAR_ROLLOVER_START_MONTH
-    )
+    late_year_release = is_late_year_rollover_eligible(release_date, expected_year)
 
     rollover_year_match = (
         late_year_release
@@ -1253,9 +1448,10 @@ def validate_comic_result(
         candidate_title,
     ).ratio()
 
-    # HARD GATE #3: title similarity for normal same-year candidates. The
-    # rollover path above is stricter and already requires exact normalized title.
-    if similarity < 0.80:
+    # HARD GATE #3: title similarity for normal same-year candidates.
+    # One-shots (no issue number) require a stricter threshold to avoid false positives.
+    min_similarity = 0.90 if requested["issue"] is None else 0.80
+    if similarity < min_similarity:
         return (
             None,
             f"Title mismatch: similarity {similarity:.2f} "
@@ -1271,12 +1467,66 @@ def validate_comic_result(
 
     return similarity, "Valid match"
 
+def _select_best_validated_match(results, comic_name, expected_year, release_date):
+    """Filter and score AirDC++ results, returning the best validated match dict or None."""
+    comic_files = [
+        r
+        for r in results
+        if r.get("path")
+        and (
+            r["path"].lower().endswith(".cbz") or r["path"].lower().endswith(".cbr")
+        )
+    ]
+
+    if not comic_files:
+        return None, "no_comic_files"
+
+    valid_matches = []
+    for candidate in comic_files:
+        score, reason = validate_comic_result(
+            comic_name,
+            candidate["path"],
+            expected_year,
+            release_date=release_date,
+        )
+
+        if score is None:
+            logger.info(f"  Rejected candidate: {candidate['path']} ({reason})")
+            continue
+
+        logger.info(
+            f"  Valid candidate: {candidate['path']} (title score: {score:.2f})"
+        )
+
+        # Slight preference for CBZ when otherwise equivalent
+        cbz_bonus = 0.01 if candidate["path"].lower().endswith(".cbz") else 0
+        valid_matches.append((score + cbz_bonus, candidate))
+
+    if not valid_matches:
+        return None, "none_passed_validation"
+
+    valid_matches.sort(key=lambda item: item[0], reverse=True)
+    best_score, best_match = valid_matches[0]
+    logger.info(
+        f"  Selected validated match: {best_match.get('path')} "
+        f"(score: {best_score:.2f}, ID: {best_match.get('id')})"
+    )
+
+    return {
+        "id": best_match.get("id"),
+        "name": best_match.get("name"),
+        "path": best_match.get("path"),
+        "size": best_match.get("size"),
+        "tth": best_match.get("tth"),
+    }, "matched"
+
+
 def search_airdcpp(comic_name, expected_year, release_date=None, is_dry_run=False):
     """
     Performs the three-step AirDC++ search process:
     1. Creates a search instance.
-    2. Executes the hub search.
-    3. Retrieves results with retries.
+    2. Executes the hub search (CBZ/CBR filtered first, then unfiltered fallback if needed).
+    3. Retrieves results with retries and validates candidates.
 
     Args:
         comic_name (str): The name of the comic to search for.
@@ -1294,7 +1544,8 @@ def search_airdcpp(comic_name, expected_year, release_date=None, is_dry_run=Fals
                Returns (None, str) if no match is found but session_search_id was obtained.
                Returns (None, None) if search instance creation failed.
     """
-    if not AIRDCPP_API_URL:
+    base_url = _get_airdcpp_base_url()
+    if not base_url:
         send_discord_notification(
             webhook_url=DISCORD_WEBHOOK_URL,
             title="Error: AirDC++ URL Missing",
@@ -1302,10 +1553,9 @@ def search_airdcpp(comic_name, expected_year, release_date=None, is_dry_run=Fals
             color=0xFF0000,
             is_dry_run=is_dry_run,
         )
-        return None, None  # Return None for both match and session_search_id
+        return None, None
 
-    headers = get_airdcpp_auth_headers(is_dry_run)
-    if not headers:
+    if not get_airdcpp_auth_headers(is_dry_run):
         send_discord_notification(
             webhook_url=DISCORD_WEBHOOK_URL,
             title="Error: AirDC++ Auth Failed",
@@ -1313,50 +1563,46 @@ def search_airdcpp(comic_name, expected_year, release_date=None, is_dry_run=Fals
             color=0xFF0000,
             is_dry_run=is_dry_run,
         )
-        return None, None  # Return None for both match and session_search_id
+        return None, None
 
-    patterns_to_try = [
-        f"{comic_name} {expected_year}",
-    ]
+    patterns_to_try = [f"{comic_name} {expected_year}"]
 
     # Late-year issues may be distributed with the following year's cover date.
     # Search that year as a fallback as well; validation still requires an exact
     # normalized title and exact issue number before accepting the rollover.
-    if (
-        release_date is not None
-        and release_date.year == expected_year
-        and release_date.month >= LATE_YEAR_ROLLOVER_START_MONTH
-    ):
-        patterns_to_try.append(
-            f"{comic_name} {expected_year + 1}"
-        )
+    if is_late_year_rollover_eligible(release_date, expected_year):
+        patterns_to_try.append(f"{comic_name} {expected_year + 1}")
 
     last_session_search_id = None
 
     for i, search_pattern in enumerate(patterns_to_try):
-        is_last_pattern = (i == len(patterns_to_try) - 1)
+        is_last_pattern = i == len(patterns_to_try) - 1
         session_search_id = None
-        hub_search_operation_id = None
 
         # --- Step 1: Create a search instance (POST /api/v1/search) ---
-        search_instance_create_endpoint = f"{AIRDCPP_API_URL}search"
+        search_instance_create_endpoint = f"{base_url}search"
         initial_instance_payload = {
             "pattern": search_pattern,
             "limit": 10,
             "expiration": 5,
         }  # 5 minutes expiration
 
-        logger.debug(f"  Attempting to create search instance for '{search_pattern}'...")
+        logger.debug(
+            f"  Attempting to create search instance for '{search_pattern}'..."
+        )
         try:
-            response = requests.post(
+            response = _airdcpp_request(
+                "POST",
                 search_instance_create_endpoint,
+                is_dry_run=is_dry_run,
                 json=initial_instance_payload,
-                headers=headers,
                 timeout=15,
             )
+            if response is None:
+                continue
             response.raise_for_status()
             response_json = response.json()
-            
+
             if "id" in response_json:
                 session_search_id = response_json["id"]
                 last_session_search_id = session_search_id
@@ -1377,7 +1623,9 @@ def search_airdcpp(comic_name, expected_year, release_date=None, is_dry_run=Fals
                     )
                 continue
         except requests.exceptions.RequestException as e:
-            logger.error(f"  Error creating search instance for '{search_pattern}': {e}")
+            logger.error(
+                f"  Error creating search instance for '{search_pattern}': {e}"
+            )
             if is_last_pattern:
                 send_discord_notification(
                     webhook_url=DISCORD_WEBHOOK_URL,
@@ -1388,231 +1636,185 @@ def search_airdcpp(comic_name, expected_year, release_date=None, is_dry_run=Fals
                 )
             continue
 
-        # --- Step 2: Perform the Hub Search (POST /api/v1/search/{instance_id}/hub_search) ---
-        hub_search_execute_endpoint = (
-            f"{AIRDCPP_API_URL}search/{session_search_id}/hub_search"
-        )
-
-        # The 'query' field itself is an object, containing 'pattern' and optional 'file_extensions'.
-        hub_search_payload_base = {"pattern": search_pattern, "limit": 10}
-
-        hub_search_payloads_to_try = [
-            {"query": {**hub_search_payload_base, "file_extensions": ["cbz"]}},
-            {"query": {**hub_search_payload_base, "file_extensions": ["cbr"]}},
-            {"query": hub_search_payload_base},  # General search fallback
-        ]
-
-        logger.debug(
-            f"  Performing hub search for '{search_pattern}' (using Session ID: {session_search_id})..."
-        )
-        for payload_attempt in hub_search_payloads_to_try:
-            try:
-                time.sleep(
-                    2
-                )  # Give a moment between creating instance and performing search
-                response = requests.post(
-                    hub_search_execute_endpoint,
-                    json=payload_attempt,
-                    headers=headers,
-                    timeout=20,
-                )
-                response.raise_for_status()
-                response_json = response.json()
-
-                if "search_id" in response_json:
-                    hub_search_operation_id = response_json["search_id"]
-                    logger.debug(
-                        f"  Hub search initiated successfully. Hub Search Operation ID: {hub_search_operation_id}"
-                    )
-                    break  # Success, proceed to step 3
-                else:
-                    logger.debug(
-                        f"  No 'search_id' found in hub search response for payload: {json.dumps(payload_attempt)}. Trying next."
-                    )
-
-            except requests.exceptions.RequestException as e:
-                logger.error(
-                    f"  Error during hub search execution with payload: {json.dumps(payload_attempt)}: {e}"
-                )
-                if is_last_pattern:
-                    send_discord_notification(
-                        webhook_url=DISCORD_WEBHOOK_URL,
-                        title="Error: AirDC++ Hub Search Execution",
-                        description=f"Error during AirDC++ hub search for '{search_pattern}' with payload {json.dumps(payload_attempt)}: {e}",
-                        color=0xFF0000,
-                        is_dry_run=is_dry_run,
-                    )
-                continue
-
-        if not hub_search_operation_id:
-            logger.error(
-                f"  Failed to initiate hub search for '{search_pattern}'. No hub search operation ID obtained."
+        try:
+            # --- Step 2 & 3: Hub Search + Result Retrieval ---
+            # Search both CBZ and CBR extensions first; only fall back to an
+            # unfiltered hub search if the extension-filtered search yields no
+            # validated match.
+            hub_search_execute_endpoint = (
+                f"{base_url}search/{session_search_id}/hub_search"
             )
-            if is_last_pattern:
-                send_discord_notification(
-                    webhook_url=DISCORD_WEBHOOK_URL,
-                    title="Error: AirDC++ Hub Search Failed",
-                    description=f"Failed to initiate AirDC++ hub search for '{search_pattern}'. No operation ID obtained.",
-                    color=0xFF8C00,
-                    is_dry_run=is_dry_run,
-                )
-            continue # Skip to the next pattern
-
-        # --- Step 3: Retrieve Results (GET /api/v1/search/{session_id}/results/start/count) with Retries ---
-        start_index = 0
-        count_limit = 100  # Fetch up to 100 results
-        max_retries = 3
-        initial_delay = 7  # seconds
-        delay_increment = 5  # seconds
-
-        # Endpoint expects the session ID from the *first* step
-        results_fetch_endpoint = f"{AIRDCPP_API_URL}search/{session_search_id}/results/{start_index}/{count_limit}"
-
-        logger.debug(
-            f"  Fetching AirDC++ search results for '{search_pattern}' (using Session Search ID: {session_search_id})..."
-        )
-
-        results = []  # Initialize results as an empty list
-
-        for attempt in range(max_retries):
-            current_delay = initial_delay + (attempt * delay_increment)
-            logger.debug(
-                f"  Waiting {current_delay} seconds before fetching results (Attempt {attempt + 1}/{max_retries})..."
-            )
-            time.sleep(current_delay)
-
-            try:
-                response = requests.get(results_fetch_endpoint, headers=headers, timeout=30)
-                response.raise_for_status()
-                results = response.json()
-
-                # If results are found (list not empty), break the retry loop
-                if isinstance(results, list) and results:
-                    logger.debug(f"  Results found on attempt {attempt + 1}.")
-                    break
-                else:
-                    logger.debug(
-                        f"  No results found on attempt {attempt + 1}. Retrying..."
-                    )
-                    results = []  # Ensure it's an empty list for clarity and loop condition
-            except requests.exceptions.Timeout:
-                logger.warning(
-                    f"  AirDC++ results fetching for '{search_pattern}' timed out on attempt {attempt + 1}."
-                )
-                results = []  # Reset results for retry
-            except requests.exceptions.RequestException as e:
-                logger.error(
-                    f"  Error fetching AirDC++ search results for '{search_pattern}' on attempt {attempt + 1}: {e}"
-                )
-                if is_last_pattern:
-                    send_discord_notification(
-                        webhook_url=DISCORD_WEBHOOK_URL,
-                        title="Error: AirDC++ Results Fetching",
-                        description=f"Error fetching AirDC++ search results for '{search_pattern}' on attempt {attempt + 1}: {e}",
-                        color=0xFF0000,
-                        is_dry_run=is_dry_run,
-                    )
-                results = []  # Reset results for retry
-
-        if isinstance(results, list) and results:
-            comic_files = [
-                r
-                for r in results
-                if r.get("path")
-                and (
-                    r["path"].lower().endswith(".cbz") or r["path"].lower().endswith(".cbr")
-                )
+            hub_search_payload_base = {"pattern": search_pattern, "limit": 10}
+            hub_search_strategies = [
+                (
+                    "cbz/cbr",
+                    {
+                        "query": {
+                            **hub_search_payload_base,
+                            "file_extensions": ["cbz", "cbr"],
+                        }
+                    },
+                ),
+                ("unfiltered", {"query": hub_search_payload_base}),
             ]
 
-            if comic_files:
-                valid_matches = []
+            start_index = 0
+            count_limit = 100
+            max_retries = 3
+            initial_delay = 7  # seconds
+            delay_increment = 5  # seconds
+            results_fetch_endpoint = (
+                f"{base_url}search/{session_search_id}/results/{start_index}/{count_limit}"
+            )
 
-                for candidate in comic_files:
-                    score, reason = validate_comic_result(
-                        comic_name,
-                        candidate["path"],
-                        expected_year,
-                        release_date=release_date,
+            for strategy_idx, (strategy_name, payload_attempt) in enumerate(
+                hub_search_strategies
+            ):
+                is_last_attempt = is_last_pattern and (
+                    strategy_idx == len(hub_search_strategies) - 1
+                )
+                hub_search_operation_id = None
+
+                logger.debug(
+                    f"  Performing {strategy_name} hub search for '{search_pattern}' "
+                    f"(Session ID: {session_search_id})..."
+                )
+                try:
+                    time.sleep(2)
+                    response = _airdcpp_request(
+                        "POST",
+                        hub_search_execute_endpoint,
+                        is_dry_run=is_dry_run,
+                        json=payload_attempt,
+                        timeout=20,
                     )
+                    if response is None:
+                        continue
+                    response.raise_for_status()
+                    response_json = response.json()
 
-                    if score is None:
-                        logger.info(
-                            f"  Rejected candidate: {candidate['path']} "
-                            f"({reason})"
+                    if "search_id" in response_json:
+                        hub_search_operation_id = response_json["search_id"]
+                        logger.debug(
+                            f"  Hub search ({strategy_name}) initiated. Operation ID: {hub_search_operation_id}"
+                        )
+                    else:
+                        logger.debug(
+                            f"  No 'search_id' found in {strategy_name} hub search response. Trying next strategy."
                         )
                         continue
+                except requests.exceptions.RequestException as e:
+                    logger.error(
+                        f"  Error during {strategy_name} hub search execution: {e}"
+                    )
+                    if is_last_attempt:
+                        send_discord_notification(
+                            webhook_url=DISCORD_WEBHOOK_URL,
+                            title="Error: AirDC++ Hub Search Execution",
+                            description=f"Error during AirDC++ hub search for '{search_pattern}': {e}",
+                            color=0xFF0000,
+                            is_dry_run=is_dry_run,
+                        )
+                    continue
 
+                if not hub_search_operation_id:
+                    continue
+
+                results = []
+                for attempt in range(max_retries):
+                    current_delay = initial_delay + (attempt * delay_increment)
+                    logger.debug(
+                        f"  Waiting {current_delay} seconds before fetching results "
+                        f"(Attempt {attempt + 1}/{max_retries})..."
+                    )
+                    time.sleep(current_delay)
+
+                    try:
+                        response = _airdcpp_request(
+                            "GET",
+                            results_fetch_endpoint,
+                            is_dry_run=is_dry_run,
+                            timeout=30,
+                        )
+                        if response is None:
+                            results = []
+                            continue
+                        response.raise_for_status()
+                        results = response.json()
+
+                        if isinstance(results, list) and results:
+                            logger.debug(
+                                f"  Results found on attempt {attempt + 1} ({strategy_name})."
+                            )
+                            break
+                        logger.debug(
+                            f"  No results found on attempt {attempt + 1}. Retrying..."
+                        )
+                        results = []
+                    except requests.exceptions.Timeout:
+                        logger.warning(
+                            f"  AirDC++ results fetching for '{search_pattern}' timed out on attempt {attempt + 1}."
+                        )
+                        results = []
+                    except requests.exceptions.RequestException as e:
+                        logger.error(
+                            f"  Error fetching AirDC++ search results for '{search_pattern}' on attempt {attempt + 1}: {e}"
+                        )
+                        if is_last_attempt:
+                            send_discord_notification(
+                                webhook_url=DISCORD_WEBHOOK_URL,
+                                title="Error: AirDC++ Results Fetching",
+                                description=f"Error fetching AirDC++ search results for '{search_pattern}' on attempt {attempt + 1}: {e}",
+                                color=0xFF0000,
+                                is_dry_run=is_dry_run,
+                            )
+                        results = []
+
+                if isinstance(results, list) and results:
+                    best_match, status = _select_best_validated_match(
+                        results, comic_name, expected_year, release_date
+                    )
+                    if best_match is not None:
+                        return best_match, session_search_id
+                    if status == "none_passed_validation":
+                        logger.info(
+                            f"  Search ({strategy_name}) returned comic files, but none passed validation for '{comic_name}'."
+                        )
+                    else:
+                        logger.info(
+                            f"  No .cbz/.cbr file found among {strategy_name} results for '{search_pattern}'."
+                        )
+                else:
                     logger.info(
-                        f"  Valid candidate: {candidate['path']} "
-                        f"(title score: {score:.2f})"
+                        f"  No search results found on AirDC++ for '{search_pattern}' ({strategy_name})."
                     )
+        finally:
+            _delete_search_instance(session_search_id, is_dry_run=is_dry_run)
 
-                    # Slight preference for CBZ when otherwise equivalent
-                    cbz_bonus = 0.01 if candidate["path"].lower().endswith(".cbz") else 0
-
-                    valid_matches.append(
-                        (score + cbz_bonus, candidate)
-                    )
-
-                if valid_matches:
-                    valid_matches.sort(
-                        key=lambda item: item[0],
-                        reverse=True,
-                    )
-
-                    best_score, best_match = valid_matches[0]
-
-                    logger.info(
-                        f"  Selected validated match: "
-                        f"{best_match.get('path')} "
-                        f"(score: {best_score:.2f}, "
-                        f"ID: {best_match.get('id')})"
-                    )
-
-                    return {
-                        "id": best_match.get("id"),
-                        "name": best_match.get("name"),
-                        "path": best_match.get("path"),
-                        "size": best_match.get("size"),
-                        "tth": best_match.get("tth"),
-                    }, session_search_id
-
-                logger.info(
-                    f"  Search returned comic files, but none passed validation "
-                    f"for '{comic_name}'."
-                )
-            else:
-                logger.info(
-                    f"  No .cbz/.cbr file found among search results for '{search_pattern}'."
-                )
-        else:
-            logger.info(f"  No search results found on AirDC++ for '{search_pattern}'.")
-
-    # If the loop finishes, both the prioritized and fallback search patterns yielded no valid files.
-    return None, last_session_search_id 
+    return None, last_session_search_id
 
 
-def download_airdcpp(file_info, session_search_id, is_dry_run=False):
+def download_airdcpp(file_info, is_dry_run=False):
     """
-    Initiates a download on AirDC++ given file_info (containing id, name, size, tth)
-    and the session_search_id used for the original search to retrieve file details.
+    Initiates a download on AirDC++ given `file_info` (containing id, name, size, tth).
 
     Args:
         file_info (dict): A dictionary containing 'id', 'name', 'size', and 'tth' of the file to download.
-        session_search_id (str): The session ID from the initial search instance creation, required by AirDC++ for some detailed lookups.
         is_dry_run (bool, optional): If True, indicates a dry run, affecting notifications. Defaults to False.
 
     Returns:
-        bool: True if the download command was successfully sent, "skipped" if already exists, False otherwise.
+        DownloadStatus: `QUEUED` if the download command was sent, `SKIPPED` if
+            the file already exists, or `FAILED` otherwise.
     """
     if is_dry_run:
         logger.info(
-            f"  [DRY RUN] Would queue download for file ID: {file_info['id']} (Name: {file_info['name']})."
+            f"  [DRY RUN] Would queue download for file ID: {file_info.get('id')} "
+            f"(Name: {file_info.get('name')})."
         )
-        return True  # Simulate success for dry run
+        return DownloadStatus.QUEUED  # Simulate success for dry run
 
-    headers = get_airdcpp_auth_headers(is_dry_run)
-    if not headers:
+    base_url = _get_airdcpp_base_url()
+    if not base_url or not get_airdcpp_auth_headers(is_dry_run):
         send_discord_notification(
             webhook_url=DISCORD_WEBHOOK_URL,
             title="Error: AirDC++ Auth Failed",
@@ -1620,7 +1822,7 @@ def download_airdcpp(file_info, session_search_id, is_dry_run=False):
             color=0xFF0000,
             is_dry_run=is_dry_run,
         )
-        return False
+        return DownloadStatus.FAILED
 
     # Extract required fields for download bundle directly from file_info
     target_name = file_info.get("name")
@@ -1629,7 +1831,7 @@ def download_airdcpp(file_info, session_search_id, is_dry_run=False):
 
     if target_name is None or size is None or tth is None:
         logger.error(
-            f"  Error: Missing 'name', 'size', or 'tth' in file info for {file_info['id']}."
+            f"  Error: Missing 'name', 'size', or 'tth' in file info for {file_info.get('id')}."
         )
         send_discord_notification(
             webhook_url=DISCORD_WEBHOOK_URL,
@@ -1638,22 +1840,28 @@ def download_airdcpp(file_info, session_search_id, is_dry_run=False):
             color=0xFF0000,
             is_dry_run=is_dry_run,
         )
-        return False
+        return DownloadStatus.FAILED
 
     # --- Queue download bundle (POST /api/v1/queue/bundles/file) ---
-    download_bundle_endpoint = f"{AIRDCPP_API_URL}queue/bundles/file"
+    download_bundle_endpoint = f"{base_url}queue/bundles/file"
     download_data = {"target_name": target_name, "size": size, "tth": tth}
 
     logger.debug(
         f"Attempting to queue download bundle to {download_bundle_endpoint} for '{target_name}'..."
     )
     try:
-        response = requests.post(
-            download_bundle_endpoint, json=download_data, headers=headers, timeout=10
+        response = _airdcpp_request(
+            "POST",
+            download_bundle_endpoint,
+            is_dry_run=is_dry_run,
+            json=download_data,
+            timeout=10,
         )
+        if response is None:
+            return DownloadStatus.FAILED
         response.raise_for_status()
         logger.info(f"  Successfully sent download command for '{target_name}'.")
-        return True
+        return DownloadStatus.QUEUED
 
     except requests.exceptions.Timeout:
         logger.warning(f"  AirDC++ download queue for '{target_name}' timed out.")
@@ -1664,7 +1872,7 @@ def download_airdcpp(file_info, session_search_id, is_dry_run=False):
             color=0xFF8C00,
             is_dry_run=is_dry_run,
         )
-        return False
+        return DownloadStatus.FAILED
     except requests.exceptions.RequestException as e:
         # Check for the specific "File exists" message in the response text
         if (
@@ -1681,7 +1889,7 @@ def download_airdcpp(file_info, session_search_id, is_dry_run=False):
                 color=0xFFFF00,  # Yellow for warning/info
                 is_dry_run=is_dry_run,
             )
-            return "skipped"  # Return "skipped" to indicate this specific scenario
+            return DownloadStatus.SKIPPED
         else:
             logger.error(
                 f"  Error initiating AirDC++ download for '{target_name}': {e}"
@@ -1693,24 +1901,10 @@ def download_airdcpp(file_info, session_search_id, is_dry_run=False):
                 color=0xFF0000,
                 is_dry_run=is_dry_run,
             )
-            return False
+            return DownloadStatus.FAILED
 
 
 # --- Main Automation Logic ---
-
-
-def log_level_type(value):
-    """
-    Custom type function for argparse to convert log level input to uppercase
-    and validate against a list of valid logging levels.
-    """
-    value = value.upper()
-    valid = ["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
-    if value not in valid:
-        raise argparse.ArgumentTypeError(
-            f"Invalid log level: {value} (choose from {', '.join(valid)})"
-        )
-    return value
 
 
 def main():
@@ -1718,10 +1912,10 @@ def main():
     Main function for the Comic Grabber Bot.
 
     Normal behavior:
-    - Synchronize the LCG pull list on every run.
-    - On Wednesday, search today's pull-list releases.
+    - Synchronize the LCG pull list on every run (unless `--retry-missing`).
+    - Search any pull-list releases scheduled for today (including Tuesday/Wednesday/Thursday releases).
     - On every day, search all unresolved comics in `retry_list.json`.
-    - Add failed searches/downloads to the retry list.
+    - Add failed searches/downloads to the retry list (retiring entries after `MAX_RETRY_ATTEMPTS`).
     - Remove retry entries as soon as a comic is queued or confirmed to already exist.
 
     Manual retry behavior:
@@ -1732,11 +1926,12 @@ def main():
     `pull_list.json` and removes releases whose dates are already in the past.
     """
     script_start_time = datetime.now()
+    load_config()
 
     # Setup command-line argument parsing.
     parser = argparse.ArgumentParser(
         description=(
-            "Monitors League of Comic Geeks, downloads Wednesday releases through "
+            "Monitors League of Comic Geeks, downloads scheduled releases through "
             "AirDC++, and automatically retries unresolved comics from retry_list.json."
         )
     )
@@ -1764,30 +1959,26 @@ def main():
         action="store_true",
         help=(
             "Search and validate normally, but do not initiate downloads or modify "
-            "retry_list.json. Discord messages are marked as dry-run notifications."
+            "pull_list.json or retry_list.json. Discord messages are marked as dry-run notifications."
         ),
     )
     parser.add_argument(
         "--log-level",
-        type=log_level_type,
+        type=str.upper,
         default="INFO",
         choices=["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"],
         help="Set the logging level. Default: INFO.",
     )
     args = parser.parse_args()
 
-    # Set logging level based on command-line argument.
+    # Configure console and file logging now that CLI args are parsed.
     numeric_log_level = getattr(logging, args.log_level, DEFAULT_LOG_LEVEL)
-    logger.setLevel(numeric_log_level)
-    console_handler.setLevel(numeric_log_level)
-    if file_handler:
-        file_handler.setLevel(numeric_log_level)
+    configure_logging(numeric_log_level)
 
     # Clean up old logs at the start of the main execution.
     cleanup_old_logs()
 
     today_date = datetime.now().date()
-    is_wednesday = today_date.weekday() == 2  # Monday=0, Wednesday=2
 
     logger.info("--- Starting Comic Grabber Bot ---")
     send_discord_notification(
@@ -1831,7 +2022,8 @@ def main():
 
         if pulled_comics_source_file:
             json_update_success = update_json_pull_list_from_excel(
-                pulled_comics_source_file
+                pulled_comics_source_file,
+                is_dry_run=args.dry_run,
             )
         else:
             json_update_success = False
@@ -1887,10 +2079,11 @@ def main():
 
     # -------------------------------------------------------------------------
     # Step 3: Build the work list.
-    # Normal runs process today's releases only on Wednesday PLUS every retry.
+    # Normal runs process any pull-list releases scheduled for today (any day
+    # of the week, including Tuesday DC releases and holiday weeks) PLUS every retry.
     # Retry-only mode processes only retry_list.json.
     # -------------------------------------------------------------------------
-    include_today_releases = is_wednesday and not args.retry_missing
+    include_today_releases = not args.retry_missing
     comics_to_search = build_comics_to_process(
         pull_list=all_comics_from_json,
         retry_list=retry_list,
@@ -1923,153 +2116,149 @@ def main():
                 color=0x00FF00,
                 is_dry_run=args.dry_run,
             )
-        elif is_wednesday:
-            logger.info(
-                f"No comics require processing today ({today_date})."
-            )
-            send_discord_notification(
-                webhook_url=DISCORD_WEBHOOK_URL,
-                title="No Comics for Today",
-                description=(
-                    f"No release-day or retry comics require processing today "
-                    f"({today_date})."
-                ),
-                color=0xFFFF00,
-                is_dry_run=args.dry_run,
-            )
         else:
             logger.info(
-                f"Today is {datetime.now().strftime('%A')}; no pending retries require processing."
+                f"No release-day or retry comics require processing today ({today_date})."
+            )
+            if today_date.weekday() == 2:
+                send_discord_notification(
+                    webhook_url=DISCORD_WEBHOOK_URL,
+                    title="No Comics for Today",
+                    description=(
+                        f"No release-day or retry comics require processing today "
+                        f"({today_date})."
+                    ),
+                    color=0xFFFF00,
+                    is_dry_run=args.dry_run,
+                )
+    else:
+        logger.info(
+            f"Found {len(comics_to_search)} comic(s) to process for download/retry."
+        )
+
+        grabbed_count = 0
+        skipped_count = 0
+        failed_count = 0
+        resolved_retry_count = 0
+
+        # -------------------------------------------------------------------------
+        # Step 4: Search/download each comic and maintain retry_list.json immediately.
+        # Writing retry changes after each comic protects state if a later comic crashes.
+        # -------------------------------------------------------------------------
+        for comic in comics_to_search:
+            comic_title_full = comic["series_name"]
+            release_date_string = comic["release_date"].strftime("%Y-%m-%d")
+            source = comic.get("source", "unknown")
+
+            logger.info(
+                f"Processing comic: {comic_title_full} "
+                f"(Release Date: {release_date_string}, Source: {source})"
             )
 
-        # Upcoming-release reporting remains based only on the normal LCG pull list.
-        _check_next_wednesday_releases(all_comics_from_json, args.dry_run)
-
-        script_end_time = datetime.now()
-        script_duration = script_end_time - script_start_time
-        logger.info("--- Comic Grabber Bot Finished ---")
-        send_discord_notification(
-            webhook_url=DISCORD_WEBHOOK_URL,
-            title="Comic Grabber Bot Status",
-            description=(
-                f"Script execution completed at: "
-                f"{script_end_time.strftime('%Y-%m-%d %H:%M:%S')}\n"
-                f"Duration: {script_duration}"
-            ),
-            color=0x3498DB,
-            is_dry_run=args.dry_run,
-        )
-        return
-
-    logger.info(
-        f"Found {len(comics_to_search)} comic(s) to process for download/retry."
-    )
-
-    grabbed_count = 0
-    skipped_count = 0
-    failed_count = 0
-    resolved_retry_count = 0
-
-    # -------------------------------------------------------------------------
-    # Step 4: Search/download each comic and maintain retry_list.json immediately.
-    # Writing retry changes after each comic protects state if a later comic crashes.
-    # -------------------------------------------------------------------------
-    for comic in comics_to_search:
-        comic_title_full = comic["series_name"]
-        release_date_string = comic["release_date"].strftime("%Y-%m-%d")
-        source = comic.get("source", "unknown")
-
-        logger.info(
-            f"Processing comic: {comic_title_full} "
-            f"(Release Date: {release_date_string}, Source: {source})"
-        )
-
-        found_match_info, session_id_for_search = search_airdcpp(
-            comic_title_full,
-            expected_year=comic["release_date"].year,
-            release_date=comic["release_date"],
-            is_dry_run=args.dry_run,
-        )
-
-        if found_match_info and session_id_for_search:
-            download_result = download_airdcpp(
-                found_match_info,
-                session_id_for_search,
+            found_match_info, session_id_for_search = search_airdcpp(
+                comic_title_full,
+                expected_year=comic["release_date"].year,
+                release_date=comic["release_date"],
                 is_dry_run=args.dry_run,
             )
 
-            if download_result is True:
-                grabbed_count += 1
-                if remove_from_retry_list(
-                    retry_list,
-                    comic,
-                    resolution="download queued successfully",
-                    is_dry_run=args.dry_run,
-                ):
-                    resolved_retry_count += 1
-
-                notification_message = (
-                    f"**Queued download for:** {comic_title_full}\n"
-                    f"Found file: `{found_match_info['path']}`\n"
-                    f"Size: {round(found_match_info['size'] / (1024 * 1024), 2)} MB\n"
-                    f"Will download as: `{found_match_info['name']}`"
-                )
-                send_discord_notification(
-                    webhook_url=DISCORD_WEBHOOK_URL,
-                    title="Comic Download Queued",
-                    description=notification_message,
-                    color=0x00FF00,
+            if found_match_info and session_id_for_search:
+                download_result = download_airdcpp(
+                    found_match_info,
                     is_dry_run=args.dry_run,
                 )
 
-            elif download_result == "skipped":
-                skipped_count += 1
-                if remove_from_retry_list(
-                    retry_list,
-                    comic,
-                    resolution="already exists on disk or in AirDC++ queue",
-                    is_dry_run=args.dry_run,
-                ):
-                    resolved_retry_count += 1
-                # `download_airdcpp()` already sends the detailed Discord message.
+                if download_result is DownloadStatus.QUEUED:
+                    grabbed_count += 1
+                    if remove_from_retry_list(
+                        retry_list,
+                        comic,
+                        resolution="download queued successfully",
+                        is_dry_run=args.dry_run,
+                    ):
+                        resolved_retry_count += 1
+
+                    size_mb = round((found_match_info.get("size") or 0) / (1024 * 1024), 2)
+                    notification_message = (
+                        f"**Queued download for:** {comic_title_full}\n"
+                        f"Found file: `{found_match_info['path']}`\n"
+                        f"Size: {size_mb} MB\n"
+                        f"Will download as: `{found_match_info['name']}`"
+                    )
+                    send_discord_notification(
+                        webhook_url=DISCORD_WEBHOOK_URL,
+                        title="Comic Download Queued",
+                        description=notification_message,
+                        color=0x00FF00,
+                        is_dry_run=args.dry_run,
+                    )
+
+                elif download_result is DownloadStatus.SKIPPED:
+                    skipped_count += 1
+                    if remove_from_retry_list(
+                        retry_list,
+                        comic,
+                        resolution="already exists on disk or in AirDC++ queue",
+                        is_dry_run=args.dry_run,
+                    ):
+                        resolved_retry_count += 1
+                    # `download_airdcpp()` already sends the detailed Discord message.
+
+                else:
+                    failed_count += 1
+                    add_or_update_retry(
+                        retry_list,
+                        comic,
+                        failure_reason="valid file found but AirDC++ download queue request failed",
+                        is_dry_run=args.dry_run,
+                    )
 
             else:
                 failed_count += 1
+
+                # If a search session existed, AirDC++ was reachable but no candidate
+                # survived validation/search. If there is no session ID, the failure was
+                # earlier (authentication/API/search-instance failure). Both are retryable.
+                if session_id_for_search:
+                    failure_reason = "no validated comic file found on AirDC++"
+                else:
+                    failure_reason = (
+                        "AirDC++ search unavailable or could not be started"
+                    )
+
+                logger.info(
+                    f"No suitable file found for {comic_title_full}. "
+                    f"Adding/updating retry queue: {failure_reason}."
+                )
                 add_or_update_retry(
                     retry_list,
                     comic,
-                    failure_reason="valid file found but AirDC++ download queue request failed",
+                    failure_reason=failure_reason,
                     is_dry_run=args.dry_run,
                 )
 
-        else:
-            failed_count += 1
+            time.sleep(1)
 
-            # If a search session existed, AirDC++ was reachable but no candidate
-            # survived validation/search. If there is no session ID, the failure was
-            # earlier (authentication/API/search-instance failure). Both are retryable.
-            if session_id_for_search:
-                failure_reason = "no validated comic file found on AirDC++"
-            else:
-                failure_reason = "AirDC++ search unavailable or could not be started"
+        # Reload from disk after processing so the final pending count reflects exactly
+        # what was persisted. In dry-run mode, use the unchanged in-memory queue.
+        if not args.dry_run:
+            retry_list = load_retry_list()
 
-            logger.info(
-                f"No suitable file found for {comic_title_full}. "
-                f"Adding/updating retry queue: {failure_reason}."
-            )
-            add_or_update_retry(
-                retry_list,
-                comic,
-                failure_reason=failure_reason,
-                is_dry_run=args.dry_run,
-            )
-
-        time.sleep(1)
-
-    # Reload from disk after processing so the final pending count reflects exactly
-    # what was persisted. In dry-run mode, use the unchanged in-memory queue.
-    if not args.dry_run:
-        retry_list = load_retry_list()
+        final_message = (
+            f"**Run Complete!**\n"
+            f"Successfully queued: {grabbed_count} comic(s)\n"
+            f"Skipped (already exists): {skipped_count} comic(s)\n"
+            f"Failed/requeued: {failed_count} comic(s)\n"
+            f"Resolved retry entries: {resolved_retry_count} comic(s)\n"
+            f"Retry queue remaining: {len(retry_list)} comic(s)"
+        )
+        send_discord_notification(
+            webhook_url=DISCORD_WEBHOOK_URL,
+            title="Comic Grabber Run Summary",
+            description=final_message,
+            color=0x00FF00 if failed_count == 0 else 0xFF8C00,
+            is_dry_run=args.dry_run,
+        )
 
     # Upcoming-release reporting always uses the normal LCG pull list rather than
     # the retry database.
@@ -2079,22 +2268,6 @@ def main():
     script_duration = script_end_time - script_start_time
 
     logger.info("--- Comic Grabber Bot Finished ---")
-    final_message = (
-        f"**Run Complete!**\n"
-        f"Successfully queued: {grabbed_count} comic(s)\n"
-        f"Skipped (already exists): {skipped_count} comic(s)\n"
-        f"Failed/requeued: {failed_count} comic(s)\n"
-        f"Resolved retry entries: {resolved_retry_count} comic(s)\n"
-        f"Retry queue remaining: {len(retry_list)} comic(s)"
-    )
-    send_discord_notification(
-        webhook_url=DISCORD_WEBHOOK_URL,
-        title="Comic Grabber Run Summary",
-        description=final_message,
-        color=0x00FF00 if failed_count == 0 else 0xFF8C00,
-        is_dry_run=args.dry_run,
-    )
-
     send_discord_notification(
         webhook_url=DISCORD_WEBHOOK_URL,
         title="Comic Grabber Bot Status",
@@ -2137,13 +2310,17 @@ def _check_next_wednesday_releases(all_comics, is_dry_run=False):
 
     next_wednesday_comics = []
     for comic_data in all_comics:
+        if not isinstance(comic_data, dict):
+            continue
         try:
             release_date_obj = datetime.strptime(
-                comic_data.get("release_date"), "%Y-%m-%d"
+                comic_data.get("release_date", ""), "%Y-%m-%d"
             ).date()
             if release_date_obj == next_wednesday:
-                next_wednesday_comics.append(comic_data["comic_name"])
-        except ValueError:
+                comic_name = comic_data.get("comic_name")
+                if comic_name:
+                    next_wednesday_comics.append(comic_name)
+        except (TypeError, ValueError):
             # Date parsing errors are handled during update_json_pull_list_from_excel
             pass
 

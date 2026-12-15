@@ -30,18 +30,20 @@ The script is designed to run unattended, including from cron or Unraid User Scr
 - **Persistent retry queue**
   - Failed searches and failed download attempts are stored separately in `retry_list.json`.
   - Retry entries survive normal LCG refreshes even after their original release dates have passed.
-  - Pending retries are processed automatically on normal runs, including non-Wednesdays.
+  - Pending retries are processed automatically on every normal run.
   - Successfully queued comics and comics AirDC++ reports as already present are removed from the retry queue.
+  - Unresolved entries are automatically retired after `MAX_RETRY_ATTEMPTS` (default: 14) with a Discord notification so stale items don't loop forever.
   - When there is nothing left to retry, `retry_list.json` remains as an empty JSON list: `[]`.
 
 - **AirDC++ search and download**
-  - Searches AirDC++ hubs for release-day comics and pending retries.
-  - Prefers CBZ files slightly over otherwise equivalent CBR results.
+  - Searches AirDC++ hubs for release-day comics (on any day of the week, including Tuesday DC releases and holiday weeks) and pending retries.
+  - Searches both CBZ and CBR extensions first (preferring CBZ slightly over otherwise equivalent CBR results), falling back to an unfiltered hub search if needed.
+  - Reuses HTTP sessions, refreshes expired Bearer tokens automatically on HTTP 401, and cleans up temporary search instances after each search.
   - Queues validated files through the AirDC++ Web API.
   - Detects the AirDC++ "file already exists" condition and treats it as a resolved comic rather than a failure.
 
 - **Strict candidate validation**
-  - Requires an exact issue-number match.
+  - Requires an exact issue-number match (and supports unnumbered one-shots/specials with a stricter title threshold).
   - Validates publication/cover year.
   - Compares normalized series titles before accepting a result.
   - Rejects unrelated titles, wrong issue numbers, old volumes, and malformed filenames instead of simply taking the first search result.
@@ -49,8 +51,8 @@ The script is designed to run unattended, including from cron or Unraid User Scr
 
 - **Safe unattended execution**
   - Persistent files, the `.env` file, temporary LCG export, and logs are resolved relative to the directory containing `comicgrabr.py`.
-  - This prevents cron, Unraid User Scripts, systemd, or another launcher from accidentally writing state files into a different working directory.
-  - Discord requests have a timeout so notification failures cannot block the comic-processing workflow indefinitely.
+  - Both `pull_list.json` and `retry_list.json` are written atomically to avoid corruption if a run is interrupted.
+  - HTTP requests to LCG, AirDC++, and Discord all use finite timeouts, and Discord notifications handle HTTP 429 rate limits and embed length limits safely.
 
 - **Discord notifications**
   - Script start/completion.
@@ -76,21 +78,22 @@ Refresh LCG pull list
         v
 Update pull_list.json
         |
-        +---- Wednesday? ---- yes ----> Search today's releases
+        +---- Releases scheduled today? ---- yes ----> Search today's releases
         |
-        +-----------------------------> Load retry_list.json
-                                         |
-                                         v
-                                  Retry unresolved comics
-                                         |
-                 +-----------------------+-----------------------+
-                 |                       |                       |
-                 v                       v                       v
-             Queued               Already exists             Failed
-                 |                       |                       |
-                 +------ remove from retry_list.json            |
-                                                                 v
-                                                      add/update retry entry
+        +--------------------------------------------> Load retry_list.json
+                                                        |
+                                                        v
+                                                 Retry unresolved comics
+                                                        |
+                                +-----------------------+-----------------------+
+                                |                       |                       |
+                                v                       v                       v
+                            Queued               Already exists             Failed
+                                |                       |                       |
+                                +------ remove from retry_list.json            |
+                                                                                v
+                                                                     add/update retry entry
+                                                                   (or retire at max retries)
 ```
 
 The key design choice is that the current LCG schedule and unresolved work are stored separately:
@@ -139,7 +142,7 @@ Optional:
    If installing manually:
 
    ```bash
-   pip install requests pandas xlrd beautifulsoup4 discord-webhook python-dotenv
+   pip install requests xlrd beautifulsoup4 python-dotenv
    ```
 
 4. Create a `.env` file in the same directory as `comicgrabr.py`.
@@ -162,11 +165,14 @@ AIRDCPP_PASSWORD="your_airdcpp_api_password"
 
 # Optional Discord notifications
 DISCORD_WEBHOOK_URL="https://discord.com/api/webhooks/YOUR_WEBHOOK_ID/YOUR_WEBHOOK_TOKEN"
+
+# Optional retry limit before retiring unresolved comics (default: 14; set 0 to disable)
+MAX_RETRY_ATTEMPTS=14
 ```
 
 ### AirDC++ URL
 
-The URL should include the API path and trailing slash:
+The URL should include the API path (a missing trailing slash is normalized automatically):
 
 ```text
 http://127.0.0.1:5600/api/v1/
@@ -245,10 +251,10 @@ python comicgrabr.py
 Normal behavior:
 
 1. Refresh the LCG pull list.
-2. Update `pull_list.json`.
-3. If today is Wednesday, search today's scheduled releases.
-4. On every day of the week, process every unresolved entry in `retry_list.json`.
-5. Add failed releases to the retry queue.
+2. Update `pull_list.json` atomically.
+3. Search any pull-list releases scheduled for today (including Tuesday DC releases, Wednesday releases, and holiday-week shifts).
+4. Process every unresolved entry in `retry_list.json`.
+5. Add failed releases to the retry queue (or retire entries that reach `MAX_RETRY_ATTEMPTS`).
 6. Remove retry entries when successfully queued or already present.
 
 If LCG cannot be refreshed, ComicGrabr can still continue using its existing local data so pending retries are not blocked by an LCG outage.
@@ -298,7 +304,7 @@ python comicgrabr.py --dry-run
 Dry-run mode searches and validates normally but:
 
 - does not queue downloads;
-- does not modify `retry_list.json`;
+- does not modify `pull_list.json` or `retry_list.json`;
 - marks Discord notifications as dry-run messages.
 
 This is useful for validating search behavior and candidate matching without changing state.
@@ -365,7 +371,7 @@ Candidate filenames are parsed and checked against the requested comic.
 
 ### Issue Number
 
-The issue number must match exactly after normalization.
+For numbered issues, the issue number must match exactly after normalization.
 
 Examples:
 
@@ -376,6 +382,8 @@ Examples:
 ```
 
 Searching for issue 19 will therefore reject issue 18, 20, 119, and unrelated results.
+
+Unnumbered one-shots and specials are also supported: when a requested comic has no issue number, candidate files must also be unnumbered and meet a stricter title-similarity threshold (`0.90` instead of `0.80`).
 
 ### Series Title
 
@@ -577,6 +585,14 @@ The expected columns are:
 ### Duplicate downloads
 
 If AirDC++ reports that the selected file already exists on disk or in its queue, ComicGrabr treats the comic as resolved. If the comic was in `retry_list.json`, its retry entry is removed.
+
+## Testing
+
+Run the unit test suite (standard library `unittest`, also compatible with `pytest`):
+
+```bash
+python3 -m unittest discover -s tests -v
+```
 
 ## License
 
