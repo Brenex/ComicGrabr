@@ -69,6 +69,19 @@ try:
 except ValueError:
     MAX_RETRY_ATTEMPTS = 14
 
+# Number of past days to retain in pull_list.json so a missed daily run (e.g.,
+# Tuesday DC releases if the host was offline) is still caught on the next run.
+try:
+    PULL_LIST_LOOKBACK_DAYS = max(0, int(os.getenv("PULL_LIST_LOOKBACK_DAYS", "3")))
+except ValueError:
+    PULL_LIST_LOOKBACK_DAYS = 3
+
+# Number of future days to include in the Discord "Upcoming Comic Releases" preview.
+try:
+    UPCOMING_LOOKAHEAD_DAYS = max(1, int(os.getenv("UPCOMING_LOOKAHEAD_DAYS", "7")))
+except ValueError:
+    UPCOMING_LOOKAHEAD_DAYS = 7
+
 LOGIN_URL = "https://leagueofcomicgeeks.com/login"
 EXPORT_URL = "https://leagueofcomicgeeks.com/member/export_pulls"
 OUTPUT_FILENAME = os.path.join(
@@ -108,7 +121,8 @@ _AIRDCPP_SESSION = None
 def load_config():
     """Load environment variables from `.env` beside this script and refresh globals."""
     global DISCORD_WEBHOOK_URL, LCG_USERNAME, LCG_PASSWORD
-    global AIRDCPP_API_URL, AIRDCPP_USERNAME, AIRDCPP_PASSWORD, MAX_RETRY_ATTEMPTS
+    global AIRDCPP_API_URL, AIRDCPP_USERNAME, AIRDCPP_PASSWORD
+    global MAX_RETRY_ATTEMPTS, PULL_LIST_LOOKBACK_DAYS, UPCOMING_LOOKAHEAD_DAYS
 
     load_dotenv(ENV_FILE)
     DISCORD_WEBHOOK_URL = os.getenv("DISCORD_WEBHOOK_URL", "")
@@ -121,6 +135,14 @@ def load_config():
         MAX_RETRY_ATTEMPTS = int(os.getenv("MAX_RETRY_ATTEMPTS", "14"))
     except ValueError:
         MAX_RETRY_ATTEMPTS = 14
+    try:
+        PULL_LIST_LOOKBACK_DAYS = max(0, int(os.getenv("PULL_LIST_LOOKBACK_DAYS", "3")))
+    except ValueError:
+        PULL_LIST_LOOKBACK_DAYS = 3
+    try:
+        UPCOMING_LOOKAHEAD_DAYS = max(1, int(os.getenv("UPCOMING_LOOKAHEAD_DAYS", "7")))
+    except ValueError:
+        UPCOMING_LOOKAHEAD_DAYS = 7
 
 
 # --- CONFIGURATION END ---
@@ -612,11 +634,25 @@ def update_json_pull_list_from_excel(excel_file_path, is_dry_run=False):
     comic_col = detected_columns.index("Comic")
     release_col = detected_columns.index("Release")
 
-    # Initialize a new map to store comics. This effectively "clears" previous data
-    # as we will only populate this with data from the current Excel file.
+    # Preserve resolved flags from the existing pull_list.json so recent releases
+    # retained within the lookback window are not re-searched once already handled.
+    resolved_keys = set()
+    if os.path.exists(PULL_LIST_DB_FILE):
+        for existing in load_pull_list():
+            if isinstance(existing, dict) and existing.get("resolved") is True:
+                resolved_keys.add(
+                    _retry_key(
+                        existing.get("comic_name", ""),
+                        existing.get("release_date", ""),
+                    )
+                )
+
+    # Initialize a new map to store comics. We retain recent past releases within
+    # PULL_LIST_LOOKBACK_DAYS so a missed daily run cannot silently drop a release.
     new_comics_map = {}
     comics_added_or_updated = 0
     today = datetime.now().date()
+    earliest_keep_date = today - timedelta(days=PULL_LIST_LOOKBACK_DAYS)
 
     for row_idx in range(1, sheet.nrows):
         try:
@@ -646,22 +682,26 @@ def update_json_pull_list_from_excel(excel_file_path, is_dry_run=False):
                 )
                 continue
 
+            release_date_str = release_date.strftime("%Y-%m-%d")
             comic_data = {
                 "comic_name": comic_name,
-                "release_date": release_date.strftime("%Y-%m-%d"),  # Store as string
+                "release_date": release_date_str,  # Store as string
             }
-            key = f"{comic_name}-{comic_data['release_date']}"
+            if _retry_key(comic_name, release_date_str) in resolved_keys:
+                comic_data["resolved"] = True
 
-            # Only store future or today's releases in the new JSON file
-            if release_date >= today:
+            key = f"{comic_name}-{release_date_str}"
+
+            # Keep releases from the recent lookback window through all future dates
+            if release_date >= earliest_keep_date:
                 if key not in new_comics_map:
                     comics_added_or_updated += 1
                     logger.debug(
-                        f"Adding new comic to JSON: {comic_name} ({comic_data['release_date']})"
+                        f"Adding new comic to JSON: {comic_name} ({release_date_str})"
                     )
                 else:
                     logger.debug(
-                        f"Updating existing comic in JSON: {comic_name} ({comic_data['release_date']})"
+                        f"Updating existing comic in JSON: {comic_name} ({release_date_str})"
                     )
                 new_comics_map[key] = comic_data  # Add or update
 
@@ -993,30 +1033,83 @@ def load_pull_list():
     return data
 
 
-def build_comics_to_process(pull_list, retry_list, today_date, include_today_releases):
+def mark_pull_list_resolved(pull_list, comic, is_dry_run=False):
     """
-    Build a deduplicated work list from today's releases and unresolved retries.
+    Mark a comic entry in `pull_list.json` as resolved so it is not re-searched
+    during the `PULL_LIST_LOOKBACK_DAYS` retention window.
+    """
+    key = _retry_key(comic["series_name"], comic["release_date"])
+    changed = False
 
-    Retry entries are always eligible because they represent unresolved work. Today's
-    pull-list releases are included only when `include_today_releases` is True (the
-    normal Wednesday behavior). If the same comic exists in both sources, it is
-    processed once and marked as coming from both sources.
+    for entry in pull_list:
+        if not isinstance(entry, dict):
+            continue
+        if _retry_key(entry.get("comic_name"), entry.get("release_date")) == key:
+            if entry.get("resolved") is not True:
+                if is_dry_run:
+                    logger.debug(
+                        f"[DRY RUN] Would mark {comic['series_name']} ({key[1]}) as resolved in {PULL_LIST_DB_FILE}."
+                    )
+                    return False
+                entry["resolved"] = True
+                changed = True
+
+    if not changed:
+        return False
+
+    try:
+        atomic_write_json(PULL_LIST_DB_FILE, pull_list)
+        logger.debug(
+            f"Marked {comic['series_name']} ({key[1]}) as resolved in {PULL_LIST_DB_FILE}."
+        )
+        return True
+    except OSError as e:
+        logger.error(f"Error updating resolved state in {PULL_LIST_DB_FILE}: {e}")
+        return False
+
+
+def build_comics_to_process(
+    pull_list,
+    retry_list,
+    today_date,
+    include_today_releases,
+    lookback_days=None,
+):
+    """
+    Build a deduplicated work list from recent/today's unresolved pull-list releases
+    and all entries in the persistent retry queue.
+
+    Retry entries are always eligible because they represent unresolved work. Pull-list
+    releases dated within `[today_date - lookback_days, today_date]` (and not already
+    marked `resolved: True`) are included when `include_today_releases` is True. This
+    ensures Tuesday/Thursday releases are still caught even if a daily run was missed.
 
     Args:
-        pull_list (list): Current/upcoming LCG pull-list entries.
+        pull_list (list): Current/recent/upcoming LCG pull-list entries.
         retry_list (list): Persistent unresolved retry entries.
         today_date (datetime.date): Current local date.
-        include_today_releases (bool): Whether today's pull-list releases should be
+        include_today_releases (bool): Whether due pull-list releases should be
                                        included alongside retries.
+        lookback_days (int, optional): Past days to check in `pull_list`. Defaults
+                                       to `PULL_LIST_LOOKBACK_DAYS`.
 
     Returns:
         list: Processing dictionaries containing `series_name`, `release_date`, and
               `source`.
     """
+    if lookback_days is None:
+        lookback_days = PULL_LIST_LOOKBACK_DAYS
+
+    earliest_due_date = today_date - timedelta(days=max(0, lookback_days))
     comics_map = {}
 
     if include_today_releases:
         for comic_data in pull_list:
+            if not isinstance(comic_data, dict):
+                continue
+            if comic_data.get("resolved") is True:
+                continue
+
             try:
                 release_date_obj = datetime.strptime(
                     comic_data.get("release_date", ""), "%Y-%m-%d"
@@ -1027,7 +1120,7 @@ def build_comics_to_process(pull_list, retry_list, today_date, include_today_rel
                 )
                 continue
 
-            if release_date_obj != today_date:
+            if not (earliest_due_date <= release_date_obj <= today_date):
                 continue
 
             comic_name = comic_data.get("comic_name")
@@ -2170,6 +2263,11 @@ def main():
 
                 if download_result is DownloadStatus.QUEUED:
                     grabbed_count += 1
+                    mark_pull_list_resolved(
+                        all_comics_from_json,
+                        comic,
+                        is_dry_run=args.dry_run,
+                    )
                     if remove_from_retry_list(
                         retry_list,
                         comic,
@@ -2195,6 +2293,11 @@ def main():
 
                 elif download_result is DownloadStatus.SKIPPED:
                     skipped_count += 1
+                    mark_pull_list_resolved(
+                        all_comics_from_json,
+                        comic,
+                        is_dry_run=args.dry_run,
+                    )
                     if remove_from_retry_list(
                         retry_list,
                         comic,
@@ -2261,8 +2364,8 @@ def main():
         )
 
     # Upcoming-release reporting always uses the normal LCG pull list rather than
-    # the retry database.
-    _check_next_wednesday_releases(all_comics_from_json, args.dry_run)
+    # the retry database, covering the next UPCOMING_LOOKAHEAD_DAYS (default 7).
+    _check_upcoming_releases(all_comics_from_json, is_dry_run=args.dry_run)
 
     script_end_time = datetime.now()
     script_duration = script_end_time - script_start_time
@@ -2282,33 +2385,39 @@ def main():
     )
 
 
-def _check_next_wednesday_releases(all_comics, is_dry_run=False):
+def _check_upcoming_releases(
+    all_comics,
+    is_dry_run=False,
+    lookahead_days=None,
+    today=None,
+):
     """
-    Checks for comics releasing next Wednesday and sends a Discord notification
-    listing those comics.
+    Checks for comics releasing in the next `lookahead_days` (default 7 days,
+    starting tomorrow) and sends a Discord notification grouped by release date.
+
+    Covers all release days (Tuesday DC releases, Wednesday releases, holiday
+    Thursday releases, and Saturday specials).
 
     Args:
-        all_comics (list): A list of dictionaries, where each dictionary represents a comic
-                           and contains at least 'comic_name' and 'release_date'.
-        is_dry_run (bool, optional): If True, indicates a dry run, affecting notifications. Defaults to False.
+        all_comics (list): Pull-list dictionaries containing 'comic_name' and 'release_date'.
+        is_dry_run (bool, optional): If True, marks Discord notifications as dry runs.
+        lookahead_days (int, optional): Days ahead to include. Defaults to `UPCOMING_LOOKAHEAD_DAYS`.
+        today (datetime.date, optional): Reference date (defaults to today).
     """
-    today = datetime.now().date()
-    # Calculate next Wednesday
-    # Weekday() returns 0 for Monday, 1 for Tuesday, ..., 6 for Sunday
-    # We want 2 for Wednesday.
-    days_until_next_wednesday = (2 - today.weekday() + 7) % 7
-    if (
-        days_until_next_wednesday == 0
-    ):  # If today is Wednesday, it means the *next* Wednesday, so add 7 days.
-        days_until_next_wednesday = 7
+    if lookahead_days is None:
+        lookahead_days = UPCOMING_LOOKAHEAD_DAYS
+    if today is None:
+        today = datetime.now().date()
 
-    next_wednesday = today + timedelta(days=days_until_next_wednesday)
+    start_date = today + timedelta(days=1)
+    end_date = today + timedelta(days=lookahead_days)
 
     logger.info(
-        f"Checking for comics releasing next Wednesday: {next_wednesday.strftime('%Y-%m-%d')}"
+        f"Checking for upcoming comics releasing between "
+        f"{start_date.strftime('%Y-%m-%d')} and {end_date.strftime('%Y-%m-%d')}"
     )
 
-    next_wednesday_comics = []
+    upcoming_by_date = {}
     for comic_data in all_comics:
         if not isinstance(comic_data, dict):
             continue
@@ -2316,18 +2425,29 @@ def _check_next_wednesday_releases(all_comics, is_dry_run=False):
             release_date_obj = datetime.strptime(
                 comic_data.get("release_date", ""), "%Y-%m-%d"
             ).date()
-            if release_date_obj == next_wednesday:
+            if start_date <= release_date_obj <= end_date:
                 comic_name = comic_data.get("comic_name")
                 if comic_name:
-                    next_wednesday_comics.append(comic_name)
+                    upcoming_by_date.setdefault(release_date_obj, []).append(comic_name)
         except (TypeError, ValueError):
             # Date parsing errors are handled during update_json_pull_list_from_excel
             pass
 
-    if next_wednesday_comics:
-        message = f"**Comics Releasing Next Wednesday ({next_wednesday.strftime('%Y-%m-%d')}):**\n"
-        for comic_name in sorted(next_wednesday_comics):
-            message += f"- {comic_name}\n"
+    total_upcoming = sum(len(names) for names in upcoming_by_date.values())
+    if upcoming_by_date:
+        sections = [
+            f"**Comics Releasing in the Next {lookahead_days} Days "
+            f"({start_date.strftime('%Y-%m-%d')} to {end_date.strftime('%Y-%m-%d')}):**"
+        ]
+        for release_date_obj in sorted(upcoming_by_date):
+            day_header = f"\n**{release_date_obj.strftime('%A, %Y-%m-%d')}:**"
+            lines = [
+                f"- {comic_name}"
+                for comic_name in sorted(upcoming_by_date[release_date_obj])
+            ]
+            sections.append("\n".join([day_header, *lines]))
+
+        message = "\n".join(sections)
         send_discord_notification(
             webhook_url=DISCORD_WEBHOOK_URL,
             title="Upcoming Comic Releases",
@@ -2336,16 +2456,21 @@ def _check_next_wednesday_releases(all_comics, is_dry_run=False):
             is_dry_run=is_dry_run,
         )
         logger.info(
-            f"Sent Discord notification for {len(next_wednesday_comics)} comics releasing next Wednesday."
+            f"Sent Discord notification for {total_upcoming} upcoming comic(s) "
+            f"across {len(upcoming_by_date)} release date(s)."
         )
     else:
         logger.info(
-            f"No comics found releasing next Wednesday ({next_wednesday.strftime('%Y-%m-%d')})."
+            f"No comics found releasing between {start_date.strftime('%Y-%m-%d')} "
+            f"and {end_date.strftime('%Y-%m-%d')}."
         )
         send_discord_notification(
             webhook_url=DISCORD_WEBHOOK_URL,
             title="Upcoming Comic Releases",
-            description=f"No comics scheduled for release next Wednesday ({next_wednesday.strftime('%Y-%m-%d')}).",
+            description=(
+                f"No comics scheduled for release in the next {lookahead_days} days "
+                f"({start_date.strftime('%Y-%m-%d')} to {end_date.strftime('%Y-%m-%d')})."
+            ),
             color=0xADD8E6,
             is_dry_run=is_dry_run,
         )

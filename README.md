@@ -59,7 +59,7 @@ The script is designed to run unattended, including from cron or Unraid User Scr
   - Successfully queued downloads.
   - Comics already present in AirDC++.
   - Search/download/API errors.
-  - Upcoming releases for the next Wednesday.
+  - Upcoming releases for the next 7 days, grouped by release date (covering Tuesday, Wednesday, Thursday, and weekend releases).
   - Dry-run notifications are clearly marked.
 
 - **Logging**
@@ -168,6 +168,12 @@ DISCORD_WEBHOOK_URL="https://discord.com/api/webhooks/YOUR_WEBHOOK_ID/YOUR_WEBHO
 
 # Optional retry limit before retiring unresolved comics (default: 14; set 0 to disable)
 MAX_RETRY_ATTEMPTS=14
+
+# Optional lookback window (days) to retain recent releases in pull_list.json (default: 3)
+PULL_LIST_LOOKBACK_DAYS=3
+
+# Optional lookahead window (days) for Discord "Upcoming Comic Releases" previews (default: 7)
+UPCOMING_LOOKAHEAD_DAYS=7
 ```
 
 ### AirDC++ URL
@@ -194,12 +200,19 @@ ComicGrabr keeps its runtime state beside `comicgrabr.py`, regardless of the wor
 
 ### `pull_list.json`
 
-This file is rebuilt from LCG and intentionally contains only current/future releases. Past releases may disappear from it during synchronization.
+This file is rebuilt from LCG and retains releases from the past `PULL_LIST_LOOKBACK_DAYS` (default: `3` days) through all upcoming dates. That way, if a daily run is missed (for example, the host is offline on a Tuesday DC release day), the unresolved comic is still caught on the next run.
+
+Once a comic is queued or confirmed to already exist, its entry is marked `"resolved": true` (and that flag is preserved across LCG refreshes during the lookback window) so it is not re-searched. Older releases beyond the lookback window are pruned automatically.
 
 Example:
 
 ```json
 [
+    {
+        "comic_name": "Batman 150",
+        "release_date": "2026-12-08",
+        "resolved": true
+    },
     {
         "comic_name": "X-Men 42",
         "release_date": "2026-12-09"
@@ -441,9 +454,10 @@ On Wednesday, the same run also processes that day's new releases.
 On other days, ComicGrabr still:
 
 - refreshes LCG;
-- updates the upcoming pull list;
+- updates the upcoming pull list (retaining the last `PULL_LIST_LOOKBACK_DAYS` days);
+- processes any releases scheduled for that day or missed within the lookback window;
 - retries unresolved comics;
-- reports the next Wednesday's releases.
+- reports upcoming releases for the next `UPCOMING_LOOKAHEAD_DAYS` days (default: 7), grouped by date.
 
 Because ComicGrabr resolves its state paths relative to `comicgrabr.py`, the scheduler's working directory does not determine where `pull_list.json`, `retry_list.json`, `.env`, or the temporary Excel file are stored.
 
@@ -484,7 +498,7 @@ When `DISCORD_WEBHOOK_URL` is configured, ComicGrabr sends notifications for eve
 - already-existing comics;
 - API/authentication/search failures;
 - retry-related failures;
-- next Wednesday's releases.
+- upcoming releases for the next 7 days (grouped by release date).
 
 Discord delivery is non-critical to the download workflow. Notification HTTP calls use a finite timeout, so a Discord outage or TLS/network problem should not leave ComicGrabr blocked indefinitely.
 

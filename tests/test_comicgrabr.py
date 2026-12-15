@@ -229,6 +229,59 @@ class TestWorkListAndRetryQueue(unittest.TestCase):
         self.assertEqual(by_name["Absolute Flash 18"]["source"], "retry")
         self.assertNotIn("issue_number", by_name["Batman 150"])
 
+    def test_lookback_window_catches_missed_day_and_skips_resolved(self):
+        wednesday = date(2026, 5, 13)
+        pull_list = [
+            # Missed Tuesday release (unresolved, 1 day ago) -> should be picked up
+            {"comic_name": "Batman 150", "release_date": "2026-05-12"},
+            # Already-resolved Tuesday release -> should be skipped
+            {"comic_name": "Superman 25", "release_date": "2026-05-12", "resolved": True},
+            # Today's Wednesday release -> should be picked up
+            {"comic_name": "X-Men 42", "release_date": "2026-05-13"},
+            # Too old (4 days ago, outside 3-day lookback) -> should be skipped
+            {"comic_name": "Old Comic 1", "release_date": "2026-05-09"},
+            # Future release -> should be skipped
+            {"comic_name": "Next Week 1", "release_date": "2026-05-20"},
+        ]
+
+        work = comicgrabr.build_comics_to_process(
+            pull_list=pull_list,
+            retry_list=[],
+            today_date=wednesday,
+            include_today_releases=True,
+            lookback_days=3,
+        )
+        names = {item["series_name"] for item in work}
+        self.assertEqual(names, {"Batman 150", "X-Men 42"})
+
+    def test_mark_pull_list_resolved(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pull_path = os.path.join(tmpdir, "pull_list.json")
+            pull_list = [
+                {"comic_name": "Batman 150", "release_date": "2026-05-12"},
+                {"comic_name": "X-Men 42", "release_date": "2026-05-13"},
+            ]
+            comic = {
+                "series_name": "Batman 150",
+                "release_date": date(2026, 5, 12),
+            }
+            with patch.object(comicgrabr, "PULL_LIST_DB_FILE", pull_path):
+                # Dry run leaves entry unresolved and does not write
+                self.assertFalse(
+                    comicgrabr.mark_pull_list_resolved(pull_list, comic, is_dry_run=True)
+                )
+                self.assertNotIn("resolved", pull_list[0])
+                self.assertFalse(os.path.exists(pull_path))
+
+                # Real run marks resolved and writes atomically
+                self.assertTrue(
+                    comicgrabr.mark_pull_list_resolved(pull_list, comic, is_dry_run=False)
+                )
+                self.assertTrue(pull_list[0]["resolved"])
+                loaded = comicgrabr.load_pull_list()
+                self.assertTrue(loaded[0]["resolved"])
+                self.assertNotIn("resolved", loaded[1])
+
     def test_retry_persistence_and_retirement(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             retry_path = os.path.join(tmpdir, "retry_list.json")
@@ -377,15 +430,32 @@ class TestAirDCPPAndDiscordHelpers(unittest.TestCase):
         finally:
             os.remove(tmp_path)
 
-    def test_check_next_wednesday_handles_malformed_entries(self):
-        malformed = [
+    def test_check_upcoming_releases_groups_next_7_days_and_handles_malformed(self):
+        monday = date(2026, 5, 11)
+        comics = [
+            {"comic_name": "Today Comic 1", "release_date": "2026-05-11"},  # today (excluded)
+            {"comic_name": "Batman 150", "release_date": "2026-05-12"},  # Tuesday (+1)
+            {"comic_name": "X-Men 42", "release_date": "2026-05-13"},  # Wednesday (+2)
+            {"comic_name": "Holiday Special 1", "release_date": "2026-05-14"},  # Thursday (+3)
+            {"comic_name": "Too Far 1", "release_date": "2026-05-19"},  # +8 (excluded)
             {"comic_name": "Valid", "release_date": None},
-            {"release_date": "2026-12-16"},
+            {"release_date": "2026-05-13"},
             "not-a-dict",
         ]
         with patch.object(comicgrabr, "send_discord_notification") as mock_notify:
-            comicgrabr._check_next_wednesday_releases(malformed, is_dry_run=True)
+            comicgrabr._check_upcoming_releases(
+                comics, is_dry_run=True, lookahead_days=7, today=monday
+            )
             mock_notify.assert_called_once()
+            desc = mock_notify.call_args.kwargs["description"]
+            self.assertIn("Tuesday, 2026-05-12", desc)
+            self.assertIn("Batman 150", desc)
+            self.assertIn("Wednesday, 2026-05-13", desc)
+            self.assertIn("X-Men 42", desc)
+            self.assertIn("Thursday, 2026-05-14", desc)
+            self.assertIn("Holiday Special 1", desc)
+            self.assertNotIn("Today Comic 1", desc)
+            self.assertNotIn("Too Far 1", desc)
 
 
 if __name__ == "__main__":
