@@ -458,5 +458,278 @@ class TestAirDCPPAndDiscordHelpers(unittest.TestCase):
             self.assertNotIn("Too Far 1", desc)
 
 
+HAS_REAL_BS4 = not isinstance(comicgrabr.BeautifulSoup, MagicMock)
+
+CHALLENGE_HTML = (
+    "<!DOCTYPE html><html><head><title>Just a moment...</title></head>"
+    "<body><script>window._cf_chl_opt={cType: 'managed'};</script></body></html>"
+)
+LOGIN_HTML = (
+    '<html><body><form method="post">'
+    '<input type="hidden" name="ci_csrf_token" value="tok123">'
+    '<input name="username"><input name="password" type="password">'
+    "</form></body></html>"
+)
+XLS_BYTES = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1fake-xls"
+
+
+def _fake_response(status_code=200, headers=None, text="", content=None, url="", json_data=None):
+    resp = MagicMock()
+    resp.status_code = status_code
+    resp.headers = headers or {}
+    resp.text = text
+    resp.content = content if content is not None else text.encode()
+    resp.url = url
+    if json_data is None:
+        resp.json.side_effect = ValueError("not json")
+    else:
+        resp.json.return_value = json_data
+    resp.raise_for_status.return_value = None
+    return resp
+
+
+def _solver_ok_response(html=LOGIN_HTML, user_agent="Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Firefox/140.0"):
+    return _fake_response(
+        json_data={
+            "status": "ok",
+            "message": "Success",
+            "solution": {
+                "url": comicgrabr.LOGIN_URL,
+                "status": 200,
+                "cookies": [
+                    {"name": "cf_clearance", "value": "clear", "domain": ".leagueofcomicgeeks.com", "path": "/"},
+                    {"name": "ci_session", "value": "sess", "domain": "leagueofcomicgeeks.com", "path": "/"},
+                ],
+                "userAgent": user_agent,
+                "response": html,
+            },
+        }
+    )
+
+
+def _fake_lcg_session():
+    session = MagicMock()
+    session.__enter__.return_value = session
+    session.__exit__.return_value = False
+    session.headers = {}
+    return session
+
+
+class TestLCGCloudflare(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.output_file = os.path.join(self.tmpdir.name, "pulls.xls")
+        patches = [
+            patch.object(comicgrabr, "LCG_USERNAME", "user"),
+            patch.object(comicgrabr, "LCG_PASSWORD", "pass"),
+            patch.object(comicgrabr, "OUTPUT_FILENAME", self.output_file),
+            patch.object(comicgrabr, "CF_SOLVER_TIMEOUT", 60),
+            patch.object(comicgrabr, "LCG_IMPERSONATE", ""),
+            patch.object(comicgrabr.time, "sleep"),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        self.addCleanup(self.tmpdir.cleanup)
+
+    def test_solver_endpoint_normalization(self):
+        cases = {
+            "": None,
+            "http://127.0.0.1:8191": "http://127.0.0.1:8191/v1",
+            "http://127.0.0.1:8191/": "http://127.0.0.1:8191/v1",
+            "http://127.0.0.1:8191/v1": "http://127.0.0.1:8191/v1",
+            " http://byparr:8191/v1/ ": "http://byparr:8191/v1",
+        }
+        for value, expected in cases.items():
+            with patch.object(comicgrabr, "CF_SOLVER_URL", value):
+                self.assertEqual(comicgrabr._get_cf_solver_endpoint(), expected, value)
+
+    def test_is_cloudflare_challenge(self):
+        managed = _fake_response(403, {"cf-mitigated": "challenge"}, CHALLENGE_HTML)
+        restricted = _fake_response(403, {"server": "cloudflare"}, "<html><title>Restricted</title></html>")
+        csrf_failure = _fake_response(403, {"server": "cloudflare"}, "The action you have requested is not allowed.")
+        normal = _fake_response(200, {}, LOGIN_HTML)
+        self.assertTrue(comicgrabr._is_cloudflare_challenge(managed))
+        self.assertTrue(comicgrabr._is_cloudflare_challenge(restricted))
+        self.assertFalse(comicgrabr._is_cloudflare_challenge(csrf_failure))
+        self.assertFalse(comicgrabr._is_cloudflare_challenge(normal))
+
+    def test_solve_cloudflare_challenge_parses_solution(self):
+        with (
+            patch.object(comicgrabr, "CF_SOLVER_URL", "http://127.0.0.1:8191"),
+            patch.object(comicgrabr.requests, "post", return_value=_solver_ok_response()) as mock_post,
+        ):
+            result = comicgrabr.solve_cloudflare_challenge(comicgrabr.LOGIN_URL)
+
+        self.assertEqual(mock_post.call_args.args[0], "http://127.0.0.1:8191/v1")
+        sent = mock_post.call_args.kwargs["json"]
+        self.assertEqual(sent["cmd"], "request.get")
+        self.assertEqual(sent["maxTimeout"], 60000)
+        self.assertEqual({c["name"] for c in result["cookies"]}, {"cf_clearance", "ci_session"})
+        self.assertIn("Firefox", result["user_agent"])
+        self.assertIn("ci_csrf_token", result["html"])
+
+    def test_solve_cloudflare_challenge_errors(self):
+        failures = [
+            # Byparr: HTTP error with FastAPI `detail`
+            _fake_response(408, json_data={"detail": "Timed out while loading the page or solving the challenge"}),
+            # FlareSolverr: status error with message
+            _fake_response(500, json_data={"status": "error", "message": "Challenge not solved"}),
+            # Non-JSON response
+            _fake_response(502, text="Bad Gateway"),
+            # Solver "succeeded" but returned a challenge page
+            _solver_ok_response(html=CHALLENGE_HTML),
+        ]
+        with patch.object(comicgrabr, "CF_SOLVER_URL", "http://127.0.0.1:8191/v1"):
+            for resp in failures:
+                with patch.object(comicgrabr.requests, "post", return_value=resp):
+                    with self.assertRaises(comicgrabr.CloudflareSolverError):
+                        comicgrabr.solve_cloudflare_challenge(comicgrabr.LOGIN_URL)
+
+            with patch.object(
+                comicgrabr.requests,
+                "post",
+                side_effect=comicgrabr.requests.exceptions.ConnectionError("refused"),
+            ):
+                with self.assertRaises(comicgrabr.CloudflareSolverError):
+                    comicgrabr.solve_cloudflare_challenge(comicgrabr.LOGIN_URL)
+
+        with patch.object(comicgrabr, "CF_SOLVER_URL", ""):
+            with self.assertRaises(comicgrabr.CloudflareSolverError):
+                comicgrabr.solve_cloudflare_challenge(comicgrabr.LOGIN_URL)
+
+    @unittest.skipUnless(HAS_REAL_BS4, "beautifulsoup4 is required to parse the login form")
+    def test_login_uses_solver_cookies_user_agent_and_csrf(self):
+        session = _fake_lcg_session()
+        session.post.return_value = _fake_response(
+            200, text="<html>My Comics</html>", url="https://leagueofcomicgeeks.com/member/home"
+        )
+        session.get.return_value = _fake_response(
+            200, {"content-type": "application/vnd.ms-excel"}, content=XLS_BYTES
+        )
+        user_agent = "Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Firefox/140.0"
+
+        with (
+            patch.object(comicgrabr, "CF_SOLVER_URL", "http://127.0.0.1:8191/v1"),
+            patch.object(comicgrabr, "_create_lcg_session", return_value=session),
+            patch.object(comicgrabr.requests, "post", return_value=_solver_ok_response(user_agent=user_agent)),
+            patch.object(comicgrabr, "send_discord_notification") as mock_notify,
+        ):
+            result = comicgrabr.login_and_download_pull_list()
+
+        self.assertEqual(result, self.output_file)
+        with open(self.output_file, "rb") as f:
+            self.assertEqual(f.read(), XLS_BYTES)
+        self.assertEqual(session.headers["User-Agent"], user_agent)
+        cookie_names = {c.args[0] for c in session.cookies.set.call_args_list}
+        self.assertEqual(cookie_names, {"cf_clearance", "ci_session"})
+        self.assertEqual(session.post.call_args.kwargs["data"]["ci_csrf_token"], "tok123")
+        # Login page came from the solver, so only the export was fetched directly.
+        session.get.assert_called_once()
+        self.assertEqual(session.get.call_args.args[0], comicgrabr.EXPORT_URL)
+        mock_notify.assert_not_called()
+
+    def test_login_without_solver_reports_cloudflare_block(self):
+        session = _fake_lcg_session()
+        session.get.return_value = _fake_response(403, {"cf-mitigated": "challenge"}, CHALLENGE_HTML)
+
+        with (
+            patch.object(comicgrabr, "CF_SOLVER_URL", ""),
+            patch.object(comicgrabr, "_create_lcg_session", return_value=session),
+            patch.object(comicgrabr, "send_discord_notification") as mock_notify,
+        ):
+            self.assertIsNone(comicgrabr.login_and_download_pull_list())
+
+        mock_notify.assert_called_once()
+        self.assertEqual(mock_notify.call_args.kwargs["title"], "Error: LCG Blocked by Cloudflare")
+        self.assertIn("CF_SOLVER_URL", mock_notify.call_args.kwargs["description"])
+
+    def test_login_reports_solver_failure(self):
+        session = _fake_lcg_session()
+
+        with (
+            patch.object(comicgrabr, "CF_SOLVER_URL", "http://127.0.0.1:8191/v1"),
+            patch.object(comicgrabr, "_create_lcg_session", return_value=session),
+            patch.object(
+                comicgrabr.requests,
+                "post",
+                side_effect=comicgrabr.requests.exceptions.ConnectionError("refused"),
+            ),
+            patch.object(comicgrabr, "send_discord_notification") as mock_notify,
+        ):
+            self.assertIsNone(comicgrabr.login_and_download_pull_list())
+
+        mock_notify.assert_called_once()
+        self.assertEqual(mock_notify.call_args.kwargs["title"], "Error: Cloudflare Solver Failed")
+        session.get.assert_not_called()
+
+    @unittest.skipUnless(HAS_REAL_BS4, "beautifulsoup4 is required to parse the login form")
+    def test_login_still_challenged_after_solver(self):
+        session = _fake_lcg_session()
+        session.post.return_value = _fake_response(403, {"cf-mitigated": "challenge"}, CHALLENGE_HTML)
+
+        with (
+            patch.object(comicgrabr, "CF_SOLVER_URL", "http://127.0.0.1:8191/v1"),
+            patch.object(comicgrabr, "_create_lcg_session", return_value=session),
+            patch.object(comicgrabr.requests, "post", return_value=_solver_ok_response()),
+            patch.object(comicgrabr, "send_discord_notification") as mock_notify,
+        ):
+            self.assertIsNone(comicgrabr.login_and_download_pull_list())
+
+        mock_notify.assert_called_once()
+        self.assertEqual(mock_notify.call_args.kwargs["title"], "Error: LCG Still Challenged After Solver")
+        self.assertIn("LCG_IMPERSONATE", mock_notify.call_args.kwargs["description"])
+
+    @unittest.skipUnless(HAS_REAL_BS4, "beautifulsoup4 is required to parse the login form")
+    def test_export_html_is_rejected(self):
+        session = _fake_lcg_session()
+        session.post.return_value = _fake_response(
+            200, text="<html>My Comics</html>", url="https://leagueofcomicgeeks.com/member/home"
+        )
+        session.get.return_value = _fake_response(
+            200, {"content-type": "text/html; charset=UTF-8"}, "<!DOCTYPE html><html>Login</html>"
+        )
+
+        with (
+            patch.object(comicgrabr, "CF_SOLVER_URL", "http://127.0.0.1:8191/v1"),
+            patch.object(comicgrabr, "_create_lcg_session", return_value=session),
+            patch.object(comicgrabr.requests, "post", return_value=_solver_ok_response()),
+            patch.object(comicgrabr, "send_discord_notification") as mock_notify,
+        ):
+            self.assertIsNone(comicgrabr.login_and_download_pull_list())
+
+        self.assertFalse(os.path.exists(self.output_file))
+        self.assertEqual(mock_notify.call_args.kwargs["title"], "Error: Excel Download Failed")
+
+    def test_create_lcg_session_impersonation(self):
+        plain_session = MagicMock()
+        plain_session.headers = {}
+        fake_curl = MagicMock()
+
+        # Default: plain requests session with static headers.
+        with patch.object(comicgrabr.requests, "Session", return_value=plain_session):
+            self.assertIs(comicgrabr._create_lcg_session(), plain_session)
+        self.assertEqual(plain_session.headers["User-Agent"], comicgrabr.HEADERS["User-Agent"])
+        fake_curl.Session.assert_not_called()
+
+        # Impersonation enabled and curl_cffi available.
+        with (
+            patch.object(comicgrabr, "LCG_IMPERSONATE", "firefox"),
+            patch.object(comicgrabr, "curl_requests", fake_curl),
+        ):
+            self.assertIs(comicgrabr._create_lcg_session(), fake_curl.Session.return_value)
+        fake_curl.Session.assert_called_once_with(impersonate="firefox")
+
+        # Impersonation requested but curl_cffi missing: fall back to requests.
+        fallback_session = MagicMock()
+        fallback_session.headers = {}
+        with (
+            patch.object(comicgrabr, "LCG_IMPERSONATE", "firefox"),
+            patch.object(comicgrabr, "curl_requests", None),
+            patch.object(comicgrabr.requests, "Session", return_value=fallback_session),
+        ):
+            self.assertIs(comicgrabr._create_lcg_session(), fallback_session)
+
+
 if __name__ == "__main__":
     unittest.main()

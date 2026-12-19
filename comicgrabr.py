@@ -4,7 +4,7 @@ Comic Grabber Bot
 
 This script automates the process of managing a comic pull list and downloading released comics.
 It performs the following key functions:
-1.  **League of Comic Geeks (LCG) Integration**: Logs into your LCG account to download the latest pull list in Excel format.
+1.  **League of Comic Geeks (LCG) Integration**: Logs into your LCG account to download the latest pull list in Excel format, optionally using a Byparr/FlareSolverr container to pass Cloudflare challenges.
 2.  **Local Pull List Management**: Parses the downloaded Excel file and maintains `pull_list.json` with current and upcoming comic releases.
 3.  **Persistent Retry Queue**: Stores unresolved releases in `retry_list.json` so failed searches/downloads survive future pull-list refreshes. Retry entries are automatically removed when a comic is successfully queued or AirDC++ reports that it already exists.
 4.  **AirDC++ Search and Download**: Searches AirDC++ hubs for release-day comics and unresolved retry entries, validates candidate title/issue/year data, and queues valid files for download.
@@ -37,6 +37,12 @@ from bs4 import BeautifulSoup  # For parsing HTML/XML
 from dotenv import load_dotenv  # For loading environment variables from a .env file
 import requests  # For making HTTP requests
 import xlrd  # For reading Excel (.xls) files
+
+# Optional third-party import: only used for LCG requests when LCG_IMPERSONATE is set.
+try:
+    from curl_cffi import requests as curl_requests  # Browser TLS fingerprint impersonation
+except ImportError:
+    curl_requests = None
 
 # --- CONFIGURATION START ---
 # Resolve all persistent/runtime paths relative to this script rather than the
@@ -82,6 +88,21 @@ try:
 except ValueError:
     UPCOMING_LOOKAHEAD_DAYS = 7
 
+# Optional Cloudflare challenge solver exposing the FlareSolverr-compatible `/v1`
+# API (Byparr or FlareSolverr). When empty, LCG is contacted directly.
+CF_SOLVER_URL = os.getenv("CF_SOLVER_URL", "")
+
+# Maximum time (seconds) the solver may spend solving a Cloudflare challenge.
+DEFAULT_CF_SOLVER_TIMEOUT = 60
+try:
+    CF_SOLVER_TIMEOUT = max(1, int(os.getenv("CF_SOLVER_TIMEOUT", str(DEFAULT_CF_SOLVER_TIMEOUT))))
+except ValueError:
+    CF_SOLVER_TIMEOUT = DEFAULT_CF_SOLVER_TIMEOUT
+
+# Optional curl_cffi browser impersonation target for LCG requests (e.g. "firefox"
+# for Byparr, "chrome" for FlareSolverr). Empty disables impersonation.
+LCG_IMPERSONATE = os.getenv("LCG_IMPERSONATE", "")
+
 LOGIN_URL = "https://leagueofcomicgeeks.com/login"
 EXPORT_URL = "https://leagueofcomicgeeks.com/member/export_pulls"
 OUTPUT_FILENAME = os.path.join(
@@ -103,12 +124,16 @@ LATE_YEAR_ROLLOVER_START_MONTH = 10
 # Network timeouts (seconds)
 LCG_REQUEST_TIMEOUT = 30
 DISCORD_REQUEST_TIMEOUT = 15
+# Extra HTTP timeout allowed on top of CF_SOLVER_TIMEOUT for the solver API call itself
+CF_SOLVER_HTTP_TIMEOUT_MARGIN = 30
 
 # Discord embed limits
 DISCORD_MAX_TITLE_LENGTH = 256
 DISCORD_MAX_DESCRIPTION_LENGTH = 4096
 
-# User-Agent header to mimic a web browser
+# User-Agent header to mimic a web browser. Only used for plain `requests` LCG
+# sessions; a Cloudflare solver's User-Agent replaces it when CF_SOLVER_URL is set,
+# and curl_cffi supplies its own browser headers when LCG_IMPERSONATE is set.
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 }
@@ -123,6 +148,7 @@ def load_config():
     global DISCORD_WEBHOOK_URL, LCG_USERNAME, LCG_PASSWORD
     global AIRDCPP_API_URL, AIRDCPP_USERNAME, AIRDCPP_PASSWORD
     global MAX_RETRY_ATTEMPTS, PULL_LIST_LOOKBACK_DAYS, UPCOMING_LOOKAHEAD_DAYS
+    global CF_SOLVER_URL, CF_SOLVER_TIMEOUT, LCG_IMPERSONATE
 
     load_dotenv(ENV_FILE)
     DISCORD_WEBHOOK_URL = os.getenv("DISCORD_WEBHOOK_URL", "")
@@ -143,6 +169,14 @@ def load_config():
         UPCOMING_LOOKAHEAD_DAYS = max(1, int(os.getenv("UPCOMING_LOOKAHEAD_DAYS", "7")))
     except ValueError:
         UPCOMING_LOOKAHEAD_DAYS = 7
+    CF_SOLVER_URL = os.getenv("CF_SOLVER_URL", "")
+    try:
+        CF_SOLVER_TIMEOUT = max(
+            1, int(os.getenv("CF_SOLVER_TIMEOUT", str(DEFAULT_CF_SOLVER_TIMEOUT)))
+        )
+    except ValueError:
+        CF_SOLVER_TIMEOUT = DEFAULT_CF_SOLVER_TIMEOUT
+    LCG_IMPERSONATE = os.getenv("LCG_IMPERSONATE", "")
 
 
 # --- CONFIGURATION END ---
@@ -422,11 +456,212 @@ def send_discord_notification(
 
 # --- League of Comic Geeks Interaction ---
 
+# Markers present in Cloudflare challenge/block pages
+CLOUDFLARE_CHALLENGE_MARKERS = (
+    "<title>Just a moment...</title>",
+    "_cf_chl_opt",
+    "/cdn-cgi/challenge-platform/",
+    "<title>Restricted</title>",
+)
+
+
+class CloudflareSolverError(Exception):
+    """Raised when the Cloudflare solver (Byparr/FlareSolverr) cannot provide clearance."""
+
+
+class LCGCloudflareBlocked(Exception):
+    """Raised when Cloudflare serves a challenge/block page instead of LCG content."""
+
+
+def _lcg_request_exceptions():
+    """Return the HTTP exception classes raised by the possible LCG session clients."""
+    exceptions = [requests.exceptions.RequestException]
+    if curl_requests is not None:
+        exceptions.append(curl_requests.exceptions.RequestException)
+    return tuple(exceptions)
+
+
+def _get_cf_solver_endpoint():
+    """Return the normalized solver `/v1` endpoint, or None when no solver is configured."""
+    url = (CF_SOLVER_URL or "").strip().rstrip("/")
+    if not url:
+        return None
+    if not url.endswith("/v1"):
+        url = f"{url}/v1"
+    return url
+
+
+def _contains_cloudflare_challenge(text):
+    """Return True if HTML text looks like a Cloudflare challenge/block page."""
+    return bool(text) and any(marker in text for marker in CLOUDFLARE_CHALLENGE_MARKERS)
+
+
+def _is_cloudflare_challenge(response):
+    """Return True if an HTTP response is a Cloudflare challenge or block page."""
+    if response is None or response.status_code not in (403, 503):
+        return False
+    if (response.headers.get("cf-mitigated") or "").lower() == "challenge":
+        return True
+    try:
+        body = response.text or ""
+    except Exception:
+        body = ""
+    return _contains_cloudflare_challenge(body)
+
+
+def _raise_if_cloudflare_blocked(response, step):
+    """Raise LCGCloudflareBlocked if `response` is a Cloudflare challenge/block page."""
+    if _is_cloudflare_challenge(response):
+        raise LCGCloudflareBlocked(
+            f"Cloudflare blocked the LCG {step} request (HTTP {response.status_code})."
+        )
+
+
+def solve_cloudflare_challenge(url):
+    """
+    Ask the configured Byparr/FlareSolverr instance to load `url` and solve any
+    Cloudflare challenge. Only the FlareSolverr-compatible `request.get` command
+    is used so either solver can be swapped in without code changes.
+
+    Returns:
+        dict: `url`, `cookies` (list of cookie dicts), `user_agent`, and `html`.
+
+    Raises:
+        CloudflareSolverError: If no solver is configured or it cannot solve the challenge.
+    """
+    endpoint = _get_cf_solver_endpoint()
+    if not endpoint:
+        raise CloudflareSolverError("CF_SOLVER_URL is not configured.")
+
+    payload = {
+        "cmd": "request.get",
+        "url": url,
+        "maxTimeout": CF_SOLVER_TIMEOUT * 1000,
+    }
+    logger.info(f"Requesting Cloudflare clearance for {url} via solver at {endpoint}...")
+    try:
+        response = requests.post(
+            endpoint,
+            json=payload,
+            timeout=CF_SOLVER_TIMEOUT + CF_SOLVER_HTTP_TIMEOUT_MARGIN,
+        )
+    except requests.exceptions.Timeout as e:
+        raise CloudflareSolverError(f"Solver at {endpoint} timed out: {e}") from e
+    except requests.exceptions.RequestException as e:
+        raise CloudflareSolverError(f"Could not reach solver at {endpoint}: {e}") from e
+
+    try:
+        data = response.json()
+    except ValueError:
+        data = None
+    if not isinstance(data, dict):
+        raise CloudflareSolverError(
+            f"Solver returned a non-JSON response (HTTP {response.status_code})."
+        )
+
+    # Byparr reports failures via HTTP 4xx/5xx with a `detail` field; FlareSolverr
+    # uses `status: "error"` with a `message` field.
+    if response.status_code >= 400 or data.get("status") != "ok":
+        message = data.get("message") or data.get("detail") or "unknown error"
+        raise CloudflareSolverError(
+            f"Solver failed (HTTP {response.status_code}): {message}"
+        )
+
+    solution = data.get("solution")
+    if not isinstance(solution, dict):
+        raise CloudflareSolverError("Solver response did not include a solution.")
+
+    html = solution.get("response") or ""
+    if _contains_cloudflare_challenge(html):
+        raise CloudflareSolverError(
+            "Solver returned a Cloudflare challenge page; the challenge was not solved."
+        )
+
+    cookies = [
+        cookie
+        for cookie in solution.get("cookies") or []
+        if isinstance(cookie, dict) and cookie.get("name")
+    ]
+    cookie_names = sorted(cookie["name"] for cookie in cookies)
+    logger.info(f"Cloudflare solver returned {len(cookies)} cookie(s).")
+    logger.debug(f"Solver cookie names: {', '.join(cookie_names) or '(none)'}")
+    if "cf_clearance" not in cookie_names:
+        logger.debug(
+            "No cf_clearance cookie was returned; Cloudflare may not have challenged the solver."
+        )
+
+    return {
+        "url": solution.get("url") or url,
+        "cookies": cookies,
+        "user_agent": solution.get("userAgent") or "",
+        "html": html,
+    }
+
+
+def _apply_solver_result_to_session(session, result):
+    """Copy solver cookies and User-Agent into an LCG HTTP session."""
+    for cookie in result["cookies"]:
+        session.cookies.set(
+            cookie["name"],
+            cookie.get("value", ""),
+            domain=cookie.get("domain", ""),
+            path=cookie.get("path") or "/",
+        )
+    # Cloudflare binds cf_clearance to the User-Agent that solved the challenge.
+    if result["user_agent"]:
+        session.headers["User-Agent"] = result["user_agent"]
+
+
+def _create_lcg_session():
+    """
+    Create the HTTP session used for LCG requests.
+
+    Uses curl_cffi browser TLS impersonation when LCG_IMPERSONATE is set and
+    curl_cffi is installed; otherwise uses a `requests.Session`.
+    """
+    impersonate = (LCG_IMPERSONATE or "").strip()
+    if impersonate:
+        if curl_requests is not None:
+            logger.info(
+                f"Using curl_cffi '{impersonate}' browser impersonation for LCG requests."
+            )
+            return curl_requests.Session(impersonate=impersonate)
+        logger.warning(
+            "LCG_IMPERSONATE is set but curl_cffi is not installed "
+            "(pip install curl_cffi). Falling back to requests."
+        )
+
+    session = requests.Session()
+    session.headers.update(HEADERS)
+    return session
+
+
+def _fetch_lcg_login_page(session):
+    """Return the LCG login page HTML, using the Cloudflare solver when configured."""
+    if _get_cf_solver_endpoint():
+        result = solve_cloudflare_challenge(LOGIN_URL)
+        _apply_solver_result_to_session(session, result)
+        if "ci_csrf_token" in result["html"]:
+            return result["html"]
+        logger.debug(
+            "Solver HTML did not contain the login form. Fetching login page with solver cookies..."
+        )
+
+    logger.debug(f"Fetching login page from {LOGIN_URL}...")
+    login_page_response = session.get(LOGIN_URL, timeout=LCG_REQUEST_TIMEOUT)
+    _raise_if_cloudflare_blocked(login_page_response, "login page")
+    login_page_response.raise_for_status()
+    return login_page_response.text
+
 
 def login_and_download_pull_list():
     """
     Logs into League of Comic Geeks, downloads the pull list Excel file,
     and returns its path.
+
+    When CF_SOLVER_URL is set, the login page is loaded through Byparr/FlareSolverr
+    and the returned Cloudflare clearance cookies and User-Agent are reused for the
+    login POST and Excel export download.
 
     Returns:
         str or None: The path to the downloaded Excel file if successful, otherwise None.
@@ -440,17 +675,13 @@ def login_and_download_pull_list():
         )
         return None
 
+    solver_configured = bool(_get_cf_solver_endpoint())
+
     try:
-        with requests.Session() as session:
-            session.headers.update(HEADERS)
+        with _create_lcg_session() as session:
+            login_page_html = _fetch_lcg_login_page(session)
 
-            logger.debug(f"Fetching login page from {LOGIN_URL}...")
-            login_page_response = session.get(
-                LOGIN_URL, timeout=LCG_REQUEST_TIMEOUT
-            )
-            login_page_response.raise_for_status()
-
-            soup = BeautifulSoup(login_page_response.text, "html.parser")
+            soup = BeautifulSoup(login_page_html, "html.parser")
             csrf_token_tag = soup.find("input", {"name": "ci_csrf_token"})
 
             if csrf_token_tag and "value" in csrf_token_tag.attrs:
@@ -482,25 +713,41 @@ def login_and_download_pull_list():
                 allow_redirects=True,
                 timeout=LCG_REQUEST_TIMEOUT,
             )
+            _raise_if_cloudflare_blocked(login_response, "login")
             login_response.raise_for_status()
 
-            if "My Comics" in login_response.text or "member" in login_response.url:
+            if "My Comics" in login_response.text or "member" in str(login_response.url):
                 logger.info("Successfully logged in to League of Comic Geeks!")
                 time.sleep(2)
 
                 logger.debug(f"Attempting to download Excel file from {EXPORT_URL}...")
-                excel_response = session.get(
-                    EXPORT_URL, stream=True, timeout=LCG_REQUEST_TIMEOUT
-                )
+                excel_response = session.get(EXPORT_URL, timeout=LCG_REQUEST_TIMEOUT)
+                _raise_if_cloudflare_blocked(excel_response, "export download")
                 excel_response.raise_for_status()
+
+                content_type = (excel_response.headers.get("content-type") or "").lower()
+                excel_content = excel_response.content or b""
+                if "text/html" in content_type and excel_content.lstrip().startswith(b"<"):
+                    logger.error(
+                        "LCG returned an HTML page instead of the pull-list Excel export."
+                    )
+                    send_discord_notification(
+                        webhook_url=DISCORD_WEBHOOK_URL,
+                        title="Error: Excel Download Failed",
+                        description=(
+                            "LCG returned an HTML page instead of the pull-list Excel export. "
+                            "The login session may have expired or been blocked."
+                        ),
+                        color=0xFF0000,
+                    )
+                    return None
 
                 if excel_response.status_code == 200:
                     os.makedirs(
                         os.path.dirname(OUTPUT_FILENAME) or ".", exist_ok=True
                     )
                     with open(OUTPUT_FILENAME, "wb") as f:
-                        for chunk in excel_response.iter_content(chunk_size=8192):
-                            f.write(chunk)
+                        f.write(excel_content)
                     logger.info(
                         f"Excel file downloaded successfully to {OUTPUT_FILENAME}"
                     )
@@ -523,7 +770,52 @@ def login_and_download_pull_list():
                 )
                 return None
 
-    except requests.exceptions.RequestException as e:
+    except CloudflareSolverError as e:
+        logger.error(f"Cloudflare solver could not obtain LCG clearance: {e}")
+        send_discord_notification(
+            webhook_url=DISCORD_WEBHOOK_URL,
+            title="Error: Cloudflare Solver Failed",
+            description=(
+                f"The Cloudflare solver at CF_SOLVER_URL could not obtain LCG clearance: {e}\n\n"
+                "Check that the Byparr/FlareSolverr container is running and reachable."
+            ),
+            color=0xFF0000,
+        )
+        return None
+    except LCGCloudflareBlocked as e:
+        if solver_configured:
+            logger.error(
+                f"{e} The solver's clearance cookies were rejected. Ensure the solver "
+                "container and ComicGrabr share the same public IP, or try LCG_IMPERSONATE."
+            )
+            send_discord_notification(
+                webhook_url=DISCORD_WEBHOOK_URL,
+                title="Error: LCG Still Challenged After Solver",
+                description=(
+                    f"{e}\n\nThe Cloudflare clearance cookies from the solver were rejected. "
+                    "Ensure the solver container and ComicGrabr use the same public IP "
+                    "(no VPN container), or set LCG_IMPERSONATE (firefox for Byparr, "
+                    "chrome for FlareSolverr) with curl_cffi installed."
+                ),
+                color=0xFF0000,
+            )
+        else:
+            logger.error(
+                f"{e} Configure CF_SOLVER_URL with Byparr or FlareSolverr "
+                "(see README 'Cloudflare Protection')."
+            )
+            send_discord_notification(
+                webhook_url=DISCORD_WEBHOOK_URL,
+                title="Error: LCG Blocked by Cloudflare",
+                description=(
+                    f"{e}\n\nConfigure CF_SOLVER_URL with a Byparr or FlareSolverr "
+                    "container (see README 'Cloudflare Protection'), or run ComicGrabr "
+                    "with --excel-file using a manually downloaded export."
+                ),
+                color=0xFF0000,
+            )
+        return None
+    except _lcg_request_exceptions() as e:
         logger.error(f"A network or HTTP error occurred during LCG interaction: {e}")
         send_discord_notification(
             webhook_url=DISCORD_WEBHOOK_URL,
