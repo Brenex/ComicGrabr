@@ -488,7 +488,7 @@ def _fake_response(status_code=200, headers=None, text="", content=None, url="",
     return resp
 
 
-def _solver_ok_response(html=LOGIN_HTML, user_agent="Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Firefox/140.0"):
+def _solver_ok_response(html=LOGIN_HTML, user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36"):
     return _fake_response(
         json_data={
             "status": "ok",
@@ -538,7 +538,7 @@ class TestLCGCloudflare(unittest.TestCase):
             "http://127.0.0.1:8191": "http://127.0.0.1:8191/v1",
             "http://127.0.0.1:8191/": "http://127.0.0.1:8191/v1",
             "http://127.0.0.1:8191/v1": "http://127.0.0.1:8191/v1",
-            " http://byparr:8191/v1/ ": "http://byparr:8191/v1",
+            " http://flaresolverr:8191/v1/ ": "http://flaresolverr:8191/v1",
         }
         for value, expected in cases.items():
             with patch.object(comicgrabr, "CF_SOLVER_URL", value):
@@ -566,7 +566,7 @@ class TestLCGCloudflare(unittest.TestCase):
         self.assertEqual(sent["cmd"], "request.get")
         self.assertEqual(sent["maxTimeout"], 60000)
         self.assertEqual({c["name"] for c in result["cookies"]}, {"cf_clearance", "ci_session"})
-        self.assertIn("Firefox", result["user_agent"])
+        self.assertIn("Chrome", result["user_agent"])
         self.assertIn("ci_csrf_token", result["html"])
 
     def test_solved_page_with_background_cloudflare_script_is_accepted(self):
@@ -583,9 +583,9 @@ class TestLCGCloudflare(unittest.TestCase):
 
     def test_solve_cloudflare_challenge_errors(self):
         failures = [
-            # Byparr: HTTP error with FastAPI `detail`
+            # HTTP error with a `detail` field
             _fake_response(408, json_data={"detail": "Timed out while loading the page or solving the challenge"}),
-            # FlareSolverr: status error with message
+            # FlareSolverr status error with message
             _fake_response(500, json_data={"status": "error", "message": "Challenge not solved"}),
             # Non-JSON response
             _fake_response(502, text="Bad Gateway"),
@@ -619,7 +619,7 @@ class TestLCGCloudflare(unittest.TestCase):
         session.get.return_value = _fake_response(
             200, {"content-type": "application/vnd.ms-excel"}, content=XLS_BYTES
         )
-        user_agent = "Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Firefox/140.0"
+        user_agent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36"
 
         with (
             patch.object(comicgrabr, "CF_SOLVER_URL", "http://127.0.0.1:8191/v1"),
@@ -672,7 +672,7 @@ class TestLCGCloudflare(unittest.TestCase):
             self.assertIsNone(comicgrabr.login_and_download_pull_list())
 
         mock_notify.assert_called_once()
-        self.assertEqual(mock_notify.call_args.kwargs["title"], "Error: Cloudflare Solver Failed")
+        self.assertEqual(mock_notify.call_args.kwargs["title"], "Error: FlareSolverr Failed")
         session.get.assert_not_called()
 
     @unittest.skipUnless(HAS_REAL_BS4, "beautifulsoup4 is required to parse the login form")
@@ -689,7 +689,7 @@ class TestLCGCloudflare(unittest.TestCase):
             self.assertIsNone(comicgrabr.login_and_download_pull_list())
 
         mock_notify.assert_called_once()
-        self.assertEqual(mock_notify.call_args.kwargs["title"], "Error: LCG Still Challenged After Solver")
+        self.assertEqual(mock_notify.call_args.kwargs["title"], "Error: LCG Still Challenged After FlareSolverr")
         self.assertIn("LCG_IMPERSONATE", mock_notify.call_args.kwargs["description"])
 
     @unittest.skipUnless(HAS_REAL_BS4, "beautifulsoup4 is required to parse the login form")
@@ -726,17 +726,17 @@ class TestLCGCloudflare(unittest.TestCase):
 
         # Impersonation enabled and curl_cffi available.
         with (
-            patch.object(comicgrabr, "LCG_IMPERSONATE", "firefox"),
+            patch.object(comicgrabr, "LCG_IMPERSONATE", "chrome"),
             patch.object(comicgrabr, "curl_requests", fake_curl),
         ):
             self.assertIs(comicgrabr._create_lcg_session(), fake_curl.Session.return_value)
-        fake_curl.Session.assert_called_once_with(impersonate="firefox")
+        fake_curl.Session.assert_called_once_with(impersonate="chrome")
 
         # Impersonation requested but curl_cffi missing: fall back to requests.
         fallback_session = MagicMock()
         fallback_session.headers = {}
         with (
-            patch.object(comicgrabr, "LCG_IMPERSONATE", "firefox"),
+            patch.object(comicgrabr, "LCG_IMPERSONATE", "chrome"),
             patch.object(comicgrabr, "curl_requests", None),
             patch.object(comicgrabr.requests, "Session", return_value=fallback_session),
         ):

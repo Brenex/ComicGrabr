@@ -15,7 +15,7 @@ The script is designed to run unattended, including from cron or Unraid User Scr
 - [Usage](#usage)
 - [Automatic Retry Queue](#automatic-retry-queue)
 - [Comic Matching and Validation](#comic-matching-and-validation)
-- [Cloudflare Protection (Byparr / FlareSolverr)](#cloudflare-protection-byparr--flaresolverr)
+- [Cloudflare Protection (FlareSolverr)](#cloudflare-protection-flaresolverr)
 - [Scheduling](#scheduling)
 - [Logging](#logging)
 - [Discord Notifications](#discord-notifications)
@@ -27,7 +27,7 @@ The script is designed to run unattended, including from cron or Unraid User Scr
   - Logs into your LCG account.
   - Downloads the current pull-list Excel export.
   - Rebuilds `pull_list.json` with current and upcoming releases.
-  - Optionally passes Cloudflare challenges through a [Byparr](https://github.com/ThePhaseless/Byparr) or [FlareSolverr](https://github.com/FlareSolverr/FlareSolverr) container (interchangeable).
+  - Optionally passes Cloudflare challenges through a [FlareSolverr](https://github.com/FlareSolverr/FlareSolverr) container.
 
 - **Persistent retry queue**
   - Failed searches and failed download attempts are stored separately in `retry_list.json`.
@@ -118,7 +118,7 @@ Before running ComicGrabr, ensure you have:
 Optional:
 
 - **Discord webhook** for notifications
-- **Byparr or FlareSolverr container** if League of Comic Geeks serves a Cloudflare challenge (see [Cloudflare Protection](#cloudflare-protection-byparr--flaresolverr))
+- **FlareSolverr container** if League of Comic Geeks serves a Cloudflare challenge (see [Cloudflare Protection](#cloudflare-protection-flaresolverr))
 - **`curl_cffi`** only if you enable `LCG_IMPERSONATE`
 
 ## Installation
@@ -179,20 +179,20 @@ PULL_LIST_LOOKBACK_DAYS=3
 # Optional lookahead window (days) for Discord "Upcoming Comic Releases" previews (default: 7)
 UPCOMING_LOOKAHEAD_DAYS=7
 
-# Optional Cloudflare solver (Byparr or FlareSolverr). Leave unset to contact LCG directly.
+# Optional FlareSolverr URL for passing Cloudflare challenges. Leave unset to contact LCG directly.
 # CF_SOLVER_URL="http://127.0.0.1:8191/v1"
 # CF_SOLVER_TIMEOUT=60
 
 # Optional browser TLS impersonation for LCG requests (requires: pip install curl_cffi).
-# Use "firefox" with Byparr or "chrome" with FlareSolverr. Leave unset to disable.
-# LCG_IMPERSONATE="firefox"
+# Use "chrome" to match FlareSolverr. Leave unset to disable.
+# LCG_IMPERSONATE="chrome"
 ```
 
 | Variable | Default | Description |
 |---|---|---|
-| `CF_SOLVER_URL` | *(unset)* | Byparr/FlareSolverr API URL. `http://host:8191`, `http://host:8191/` and `http://host:8191/v1` are all accepted. |
-| `CF_SOLVER_TIMEOUT` | `60` | Seconds the solver may spend solving the Cloudflare challenge. |
-| `LCG_IMPERSONATE` | *(unset)* | `curl_cffi` impersonation target for LCG requests (e.g. `firefox`, `chrome`). Off by default; only use it if Cloudflare still challenges ComicGrabr after the solver succeeds. |
+| `CF_SOLVER_URL` | *(unset)* | FlareSolverr API URL. `http://host:8191`, `http://host:8191/` and `http://host:8191/v1` are all accepted. |
+| `CF_SOLVER_TIMEOUT` | `60` | Seconds FlareSolverr may spend solving the Cloudflare challenge. |
+| `LCG_IMPERSONATE` | *(unset)* | `curl_cffi` impersonation target for LCG requests (use `chrome` to match FlareSolverr). Off by default; only use it if Cloudflare still challenges ComicGrabr after FlareSolverr succeeds. |
 
 ### AirDC++ URL
 
@@ -457,7 +457,7 @@ But the rollover exception will not accept:
 
 When multiple otherwise valid candidates are available, CBZ receives a small preference over CBR.
 
-## Cloudflare Protection (Byparr / FlareSolverr)
+## Cloudflare Protection (FlareSolverr)
 
 League of Comic Geeks may serve a Cloudflare "Just a moment..." / "Verify you are human" challenge. Normal browsers pass it automatically, but plain HTTP clients such as Python `requests` (and even `curl_cffi` on its own) cannot. When this happens, ComicGrabr logs and sends:
 
@@ -467,40 +467,36 @@ Error: LCG Blocked by Cloudflare
 
 and continues with its existing local pull/retry data.
 
-To fix this, run a challenge solver container and point ComicGrabr at it. ComicGrabr only uses the FlareSolverr-compatible `request.get` API, so **Byparr and FlareSolverr are interchangeable**: they use the same port (`8191`), the same URL, and the same `.env` settings.
+To fix this, run a [FlareSolverr](https://github.com/FlareSolverr/FlareSolverr) container and point ComicGrabr at it.
 
 ### How it works
 
-1. ComicGrabr asks the solver to open the LCG login page in a real browser, which passes the Cloudflare challenge.
-2. The solver returns the page HTML, its cookies (including `cf_clearance` and the LCG session cookie), and its browser User-Agent.
+1. ComicGrabr asks FlareSolverr to open the LCG login page in a real Chrome browser, which passes the Cloudflare challenge.
+2. FlareSolverr returns the page HTML, its cookies (including `cf_clearance` and the LCG session cookie), and its browser User-Agent.
 3. ComicGrabr reads the login CSRF token from that HTML, copies the cookies and User-Agent into its own session, then logs in and downloads the Excel export itself.
 
-The solver never sees your LCG password; only the login page is loaded through it.
+FlareSolverr never sees your LCG password; only the login page is loaded through it.
 
-### 1. Run Byparr (recommended)
+### 1. Run FlareSolverr
 
-Byparr uses a hardened Firefox-based browser and generally handles Cloudflare managed/Turnstile challenges better than FlareSolverr.
-
-On Unraid, install **Byparr** from Community Applications, or run it from the terminal:
+On Unraid, install **FlareSolverr** from Community Applications, or run it from the terminal:
 
 ```bash
 docker run -d \
-  --name=byparr \
+  --name=flaresolverr \
   -p 8191:8191 \
-  --shm-size=1g \
-  --tmpfs /tmp:exec,mode=1777,size=1G \
-  -e BROWSER_TIMEZONE=America/Los_Angeles \
-  -e BROWSER_LOCALE=en-US \
+  --tmpfs /tmp:size=256M,mode=1777 \
+  -e TZ=America/Los_Angeles \
   --restart unless-stopped \
-  ghcr.io/thephaseless/byparr:latest
+  ghcr.io/flaresolverr/flaresolverr:latest
 ```
 
 Notes:
 
-- `--tmpfs /tmp` keeps Byparr's heavy temporary browser writes in RAM instead of on your array/cache drive.
-- Setting `BROWSER_TIMEZONE` and `BROWSER_LOCALE` (adjust to your location) skips Byparr's GeoIP lookup at start-up. Byparr does not accept connections until start-up is finished.
+- `--tmpfs /tmp` keeps temporary browser profile writes in RAM instead of on your array/cache drive.
+- Set `TZ` to your timezone.
 - **Do not expose port 8191 to the internet.** Anyone who can reach it can use it as a browser proxy.
-- **The solver must use the same public IP as ComicGrabr.** Cloudflare ties `cf_clearance` to the IP and User-Agent that solved the challenge, so do not route the solver through a VPN container (e.g. Gluetun) unless ComicGrabr uses the same VPN.
+- **FlareSolverr must use the same public IP as ComicGrabr.** Cloudflare ties `cf_clearance` to the IP and User-Agent that solved the challenge, so do not route FlareSolverr through a VPN container (e.g. Gluetun) unless ComicGrabr uses the same VPN.
 
 ### 2. Configure ComicGrabr
 
@@ -512,11 +508,11 @@ CF_SOLVER_URL="http://127.0.0.1:8191/v1"
 
 Use `127.0.0.1` when ComicGrabr runs on the same Unraid host as the container (the port is published to the host). Otherwise use the host's LAN IP, e.g. `http://192.168.1.10:8191/v1`.
 
-When `CF_SOLVER_URL` is set, ComicGrabr always loads the LCG login page through the solver. Remove or empty it to go back to direct requests.
+When `CF_SOLVER_URL` is set, ComicGrabr always loads the LCG login page through FlareSolverr. Remove or empty it to go back to direct requests.
 
 ### 3. Verify
 
-Check that the solver can pass the LCG challenge:
+Check that FlareSolverr can pass the LCG challenge:
 
 ```bash
 curl -s -X POST http://127.0.0.1:8191/v1 \
@@ -525,7 +521,7 @@ curl -s -X POST http://127.0.0.1:8191/v1 \
   | head -c 600
 ```
 
-A working solver returns `"status":"ok"` with a `solution` containing cookies and the LCG login page HTML (not a "Just a moment..." page). Then test ComicGrabr without changing any state:
+A working instance returns `"status":"ok"` with a `solution` containing cookies and the LCG login page HTML (not a "Just a moment..." page). Then test ComicGrabr without changing any state:
 
 ```bash
 /mnt/user/scripts/ComicGrabr/.venv/bin/python /mnt/user/scripts/ComicGrabr/comicgrabr.py --dry-run --log-level DEBUG
@@ -534,43 +530,29 @@ A working solver returns `"status":"ok"` with a `solution` containing cookies an
 Look for:
 
 ```text
-Requesting Cloudflare clearance for https://leagueofcomicgeeks.com/login via solver at http://127.0.0.1:8191/v1...
-Cloudflare solver returned N cookie(s).
+Requesting Cloudflare clearance for https://leagueofcomicgeeks.com/login via FlareSolverr at http://127.0.0.1:8191/v1...
+FlareSolverr returned N cookie(s).
 Successfully logged in to League of Comic Geeks!
 Excel file downloaded successfully to ...
 ```
 
-### Switching to FlareSolverr
-
-Stop and remove Byparr, then run FlareSolverr on the same port:
-
-```bash
-docker stop byparr && docker rm byparr
-docker run -d \
-  --name=flaresolverr \
-  -p 8191:8191 \
-  --tmpfs /tmp:size=256M,mode=1777 \
-  -e TZ=America/Los_Angeles \
-  --restart unless-stopped \
-  ghcr.io/flaresolverr/flaresolverr:latest
-```
-
-No ComicGrabr code or `.env` changes are required. If you use `LCG_IMPERSONATE`, change it to `chrome` because FlareSolverr uses Chrome.
-
 ### Optional: browser TLS impersonation (`LCG_IMPERSONATE`)
 
-Cloudflare can also compare the TLS fingerprint of later requests with the browser that solved the challenge. If the solver succeeds but you receive `Error: LCG Still Challenged After Solver`, enable `curl_cffi` impersonation for ComicGrabr's own LCG requests:
+Cloudflare can also compare the TLS fingerprint of later requests with the browser that solved the challenge. This is not normally needed, but if FlareSolverr succeeds and you still receive `Error: LCG Still Challenged After FlareSolverr`, enable `curl_cffi` impersonation for ComicGrabr's own LCG requests:
 
 ```bash
 /mnt/user/scripts/ComicGrabr/.venv/bin/pip install curl_cffi
 ```
 
 ```dotenv
-LCG_IMPERSONATE="firefox"   # Byparr (Firefox-based)
-# LCG_IMPERSONATE="chrome"  # FlareSolverr (Chrome-based)
+LCG_IMPERSONATE="chrome"
 ```
 
-This is off by default. If `LCG_IMPERSONATE` is set but `curl_cffi` is not installed, ComicGrabr logs a warning and falls back to `requests`. The solver's User-Agent is still used so it matches `cf_clearance`.
+This is off by default. If `LCG_IMPERSONATE` is set but `curl_cffi` is not installed, ComicGrabr logs a warning and falls back to `requests`. FlareSolverr's User-Agent is still used so it matches `cf_clearance`.
+
+### Other solvers
+
+ComicGrabr only uses FlareSolverr's `request.get` API, so other FlareSolverr-compatible solvers can be pointed to by `CF_SOLVER_URL`. Only FlareSolverr is tested and supported for League of Comic Geeks.
 
 ## Scheduling
 
@@ -735,9 +717,9 @@ LCG website changes may occasionally require updates to login or CSRF-token hand
 
 | Discord/log error | Meaning | Fix |
 |---|---|---|
-| `Error: LCG Blocked by Cloudflare` | LCG served a Cloudflare challenge and no solver is configured. | Set up Byparr/FlareSolverr and `CF_SOLVER_URL` (see [Cloudflare Protection](#cloudflare-protection-byparr--flaresolverr)). |
-| `Error: Cloudflare Solver Failed` | The solver could not be reached, timed out, or could not pass the challenge. | Check that the container is running, `CF_SOLVER_URL` is correct, and run the `curl` check above. Try increasing `CF_SOLVER_TIMEOUT`, or switch solvers. |
-| `Error: LCG Still Challenged After Solver` | The solver passed the challenge, but Cloudflare rejected its cookies for ComicGrabr's own requests. | Make sure the solver and ComicGrabr share the same public IP (no VPN container), then try `LCG_IMPERSONATE`. |
+| `Error: LCG Blocked by Cloudflare` | LCG served a Cloudflare challenge and FlareSolverr is not configured. | Set up FlareSolverr and `CF_SOLVER_URL` (see [Cloudflare Protection](#cloudflare-protection-flaresolverr)). |
+| `Error: FlareSolverr Failed` | FlareSolverr could not be reached, timed out, or could not pass the challenge. | Check that the container is running, `CF_SOLVER_URL` is correct, and run the `curl` check above. Try increasing `CF_SOLVER_TIMEOUT` or updating the FlareSolverr image. |
+| `Error: LCG Still Challenged After FlareSolverr` | FlareSolverr passed the challenge, but Cloudflare rejected its cookies for ComicGrabr's own requests. | Make sure FlareSolverr and ComicGrabr share the same public IP (no VPN container), then try `LCG_IMPERSONATE="chrome"`. |
 | `Error: Excel Download Failed` (HTML page) | LCG returned a web page instead of the Excel export. | The login session expired or was blocked; run again with `--log-level DEBUG`. |
 
 Until LCG access works again, you can download the pull-list export from LCG in your browser and run:
