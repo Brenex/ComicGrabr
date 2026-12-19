@@ -146,7 +146,7 @@ Optional:
    If installing manually:
 
    ```bash
-   pip install requests xlrd beautifulsoup4 python-dotenv
+   pip install requests xlrd python-dotenv
    ```
 
 4. Create a `.env` file in the same directory as `comicgrabr.py`.
@@ -740,14 +740,6 @@ The expected columns are:
 ### Duplicate downloads
 
 If AirDC++ reports that the selected file already exists on disk or in its queue, ComicGrabr treats the comic as resolved. If the comic was in `retry_list.json`, its retry entry is removed.
-
-## Testing
-
-Run the unit test suite (standard library `unittest`, also compatible with `pytest`):
-
-```bash
-python3 -m unittest discover -s tests -v
-```
 
 ## License
 

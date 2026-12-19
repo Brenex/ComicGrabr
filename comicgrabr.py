@@ -23,6 +23,7 @@ import argparse  # For parsing command-line arguments
 from datetime import datetime, timedelta, timezone  # For handling dates and times
 from difflib import SequenceMatcher  # For comparing normalized comic title similarity
 from enum import Enum  # For explicit download result statuses
+from html.parser import HTMLParser  # For extracting the LCG login CSRF token
 import json  # For file operations using JSON
 import logging  # For logging functionality
 import os  # For interacting with the operating system
@@ -31,9 +32,9 @@ import re  # For regular-expression parsing and validation of comic titles/issue
 import sys  # For interacting with the system (e.g., stdout for logging)
 import time  # For delays and timing
 import unicodedata  # For normalizing Unicode characters in comic titles
+from urllib.parse import urlsplit, urlunsplit  # For validating and redacting URLs
 
 # Third-party imports
-from bs4 import BeautifulSoup  # For parsing HTML/XML
 from dotenv import load_dotenv  # For loading environment variables from a .env file
 import requests  # For making HTTP requests
 import xlrd  # For reading Excel (.xls) files
@@ -60,48 +61,31 @@ LOG_RETENTION_DAYS = 56
 # Default LOG_LEVEL. This will be overridden by command-line argument if provided.
 DEFAULT_LOG_LEVEL = logging.INFO
 
-# Runtime configuration values (populated by load_config() from environment / .env)
-DISCORD_WEBHOOK_URL = os.getenv("DISCORD_WEBHOOK_URL", "")
-LCG_USERNAME = os.getenv("LCG_USERNAME")
-LCG_PASSWORD = os.getenv("LCG_PASSWORD")
-AIRDCPP_API_URL = os.getenv("AIRDCPP_API_URL")
-AIRDCPP_USERNAME = os.getenv("AIRDCPP_USERNAME")
-AIRDCPP_PASSWORD = os.getenv("AIRDCPP_PASSWORD")
-
-# Maximum retry attempts before an unresolved comic is retired from retry_list.json.
-# Set MAX_RETRY_ATTEMPTS=0 in .env to disable automatic expiration.
-try:
-    MAX_RETRY_ATTEMPTS = int(os.getenv("MAX_RETRY_ATTEMPTS", "14"))
-except ValueError:
-    MAX_RETRY_ATTEMPTS = 14
-
-# Number of past days to retain in pull_list.json so a missed daily run (e.g.,
-# Tuesday DC releases if the host was offline) is still caught on the next run.
-try:
-    PULL_LIST_LOOKBACK_DAYS = max(0, int(os.getenv("PULL_LIST_LOOKBACK_DAYS", "3")))
-except ValueError:
-    PULL_LIST_LOOKBACK_DAYS = 3
-
-# Number of future days to include in the Discord "Upcoming Comic Releases" preview.
-try:
-    UPCOMING_LOOKAHEAD_DAYS = max(1, int(os.getenv("UPCOMING_LOOKAHEAD_DAYS", "7")))
-except ValueError:
-    UPCOMING_LOOKAHEAD_DAYS = 7
-
-# Optional FlareSolverr `/v1` API URL used to pass Cloudflare challenges.
-# When empty, LCG is contacted directly.
-CF_SOLVER_URL = os.getenv("CF_SOLVER_URL", "")
-
 # Maximum time (seconds) FlareSolverr may spend solving a Cloudflare challenge.
 DEFAULT_CF_SOLVER_TIMEOUT = 60
-try:
-    CF_SOLVER_TIMEOUT = max(1, int(os.getenv("CF_SOLVER_TIMEOUT", str(DEFAULT_CF_SOLVER_TIMEOUT))))
-except ValueError:
-    CF_SOLVER_TIMEOUT = DEFAULT_CF_SOLVER_TIMEOUT
 
+# Runtime configuration values (populated by _refresh_config_from_env() / load_config())
+DISCORD_WEBHOOK_URL = ""
+LCG_USERNAME = None
+LCG_PASSWORD = None
+AIRDCPP_API_URL = None
+AIRDCPP_USERNAME = None
+AIRDCPP_PASSWORD = None
+# Maximum retry attempts before an unresolved comic is retired from retry_list.json.
+# Set MAX_RETRY_ATTEMPTS=0 in .env to disable automatic expiration.
+MAX_RETRY_ATTEMPTS = 14
+# Number of past days to retain in pull_list.json so a missed daily run (e.g.,
+# Tuesday DC releases if the host was offline) is still caught on the next run.
+PULL_LIST_LOOKBACK_DAYS = 3
+# Number of future days to include in the Discord "Upcoming Comic Releases" preview.
+UPCOMING_LOOKAHEAD_DAYS = 7
+# Optional FlareSolverr `/v1` API URL used to pass Cloudflare challenges.
+# When empty, LCG is contacted directly.
+CF_SOLVER_URL = ""
+CF_SOLVER_TIMEOUT = DEFAULT_CF_SOLVER_TIMEOUT
 # Optional curl_cffi browser impersonation target for LCG requests (e.g. "chrome"
 # to match FlareSolverr's Chrome browser). Empty disables impersonation.
-LCG_IMPERSONATE = os.getenv("LCG_IMPERSONATE", "")
+LCG_IMPERSONATE = ""
 
 LOGIN_URL = "https://leagueofcomicgeeks.com/login"
 EXPORT_URL = "https://leagueofcomicgeeks.com/member/export_pulls"
@@ -143,40 +127,47 @@ AIRDCPP_AUTH_TOKEN = None
 _AIRDCPP_SESSION = None
 
 
-def load_config():
-    """Load environment variables from `.env` beside this script and refresh globals."""
+def _parse_int_env(name, default, minimum=None):
+    """Parse an integer environment variable with fallback and optional lower bound."""
+    try:
+        value = int(os.getenv(name, str(default)))
+    except ValueError:
+        value = default
+    if minimum is not None:
+        value = max(minimum, value)
+    return value
+
+
+def _refresh_config_from_env():
+    """Populate runtime configuration globals from current environment variables."""
     global DISCORD_WEBHOOK_URL, LCG_USERNAME, LCG_PASSWORD
     global AIRDCPP_API_URL, AIRDCPP_USERNAME, AIRDCPP_PASSWORD
     global MAX_RETRY_ATTEMPTS, PULL_LIST_LOOKBACK_DAYS, UPCOMING_LOOKAHEAD_DAYS
     global CF_SOLVER_URL, CF_SOLVER_TIMEOUT, LCG_IMPERSONATE
 
-    load_dotenv(ENV_FILE)
     DISCORD_WEBHOOK_URL = os.getenv("DISCORD_WEBHOOK_URL", "")
     LCG_USERNAME = os.getenv("LCG_USERNAME")
     LCG_PASSWORD = os.getenv("LCG_PASSWORD")
     AIRDCPP_API_URL = os.getenv("AIRDCPP_API_URL")
     AIRDCPP_USERNAME = os.getenv("AIRDCPP_USERNAME")
     AIRDCPP_PASSWORD = os.getenv("AIRDCPP_PASSWORD")
-    try:
-        MAX_RETRY_ATTEMPTS = int(os.getenv("MAX_RETRY_ATTEMPTS", "14"))
-    except ValueError:
-        MAX_RETRY_ATTEMPTS = 14
-    try:
-        PULL_LIST_LOOKBACK_DAYS = max(0, int(os.getenv("PULL_LIST_LOOKBACK_DAYS", "3")))
-    except ValueError:
-        PULL_LIST_LOOKBACK_DAYS = 3
-    try:
-        UPCOMING_LOOKAHEAD_DAYS = max(1, int(os.getenv("UPCOMING_LOOKAHEAD_DAYS", "7")))
-    except ValueError:
-        UPCOMING_LOOKAHEAD_DAYS = 7
+    MAX_RETRY_ATTEMPTS = _parse_int_env("MAX_RETRY_ATTEMPTS", 14)
+    PULL_LIST_LOOKBACK_DAYS = _parse_int_env("PULL_LIST_LOOKBACK_DAYS", 3, minimum=0)
+    UPCOMING_LOOKAHEAD_DAYS = _parse_int_env("UPCOMING_LOOKAHEAD_DAYS", 7, minimum=1)
     CF_SOLVER_URL = os.getenv("CF_SOLVER_URL", "")
-    try:
-        CF_SOLVER_TIMEOUT = max(
-            1, int(os.getenv("CF_SOLVER_TIMEOUT", str(DEFAULT_CF_SOLVER_TIMEOUT)))
-        )
-    except ValueError:
-        CF_SOLVER_TIMEOUT = DEFAULT_CF_SOLVER_TIMEOUT
+    CF_SOLVER_TIMEOUT = _parse_int_env(
+        "CF_SOLVER_TIMEOUT", DEFAULT_CF_SOLVER_TIMEOUT, minimum=1
+    )
     LCG_IMPERSONATE = os.getenv("LCG_IMPERSONATE", "")
+
+
+def load_config():
+    """Load environment variables from `.env` beside this script and refresh globals."""
+    load_dotenv(ENV_FILE)
+    _refresh_config_from_env()
+
+
+_refresh_config_from_env()
 
 
 # --- CONFIGURATION END ---
@@ -456,13 +447,13 @@ def send_discord_notification(
 
 # --- League of Comic Geeks Interaction ---
 
-# Markers present only in Cloudflare challenge/block pages. Do not match
-# `/cdn-cgi/challenge-platform/` alone: Cloudflare also injects a background
-# script from that path into normal, already-cleared pages.
+# Markers present only in Cloudflare challenge/block pages (matched case-insensitively).
+# Do not match `/cdn-cgi/challenge-platform/` alone: Cloudflare also injects a
+# background script from that path into normal, already-cleared pages.
 CLOUDFLARE_CHALLENGE_MARKERS = (
-    "<title>Just a moment...</title>",
+    "<title>just a moment...</title>",
     "_cf_chl_opt",
-    "<title>Restricted</title>",
+    "<title>restricted</title>",
 )
 
 
@@ -474,12 +465,57 @@ class LCGCloudflareBlocked(Exception):
     """Raised when Cloudflare serves a challenge/block page instead of LCG content."""
 
 
+class _CSRFTokenParser(HTMLParser):
+    """Minimal HTML parser that extracts `value` from `<input name="ci_csrf_token">`."""
+
+    def __init__(self):
+        super().__init__()
+        self.token = None
+
+    def handle_starttag(self, tag, attrs):
+        if self.token is not None or tag.lower() != "input":
+            return
+        attr_map = {k.lower(): v for k, v in attrs if k}
+        if attr_map.get("name") == "ci_csrf_token" and "value" in attr_map:
+            self.token = attr_map["value"] or ""
+
+
+def _extract_csrf_token(html):
+    """Return the `ci_csrf_token` input value from LCG login HTML, or None if missing."""
+    if not html:
+        return None
+    parser = _CSRFTokenParser()
+    parser.feed(html)
+    parser.close()
+    return parser.token
+
+
 def _lcg_request_exceptions():
     """Return the HTTP exception classes raised by the possible LCG session clients."""
     exceptions = [requests.exceptions.RequestException]
     if curl_requests is not None:
-        exceptions.append(curl_requests.exceptions.RequestException)
+        curl_exc_mod = getattr(curl_requests, "exceptions", None)
+        curl_exc = (
+            getattr(curl_exc_mod, "RequestException", None)
+            or getattr(curl_requests, "RequestsError", None)
+        )
+        if isinstance(curl_exc, type) and issubclass(curl_exc, BaseException):
+            exceptions.append(curl_exc)
     return tuple(exceptions)
+
+
+def _redact_url(url):
+    """Strip embedded username/password credentials from a URL before logging or alerting."""
+    if not url:
+        return ""
+    parts = urlsplit(url)
+    if not parts.username and not parts.password:
+        return url
+    host = parts.hostname or ""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    netloc = f"{host}:{parts.port}" if parts.port is not None else host
+    return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
 
 
 def _get_cf_solver_endpoint():
@@ -494,15 +530,30 @@ def _get_cf_solver_endpoint():
 
 def _contains_cloudflare_challenge(text):
     """Return True if HTML text looks like a Cloudflare challenge/block page."""
-    return bool(text) and any(marker in text for marker in CLOUDFLARE_CHALLENGE_MARKERS)
+    if not text:
+        return False
+    lower_text = text.lower()
+    return any(marker in lower_text for marker in CLOUDFLARE_CHALLENGE_MARKERS)
+
+
+def _has_cf_mitigated_challenge_header(headers):
+    """Return True if HTTP headers contain `cf-mitigated: challenge` (case-insensitive)."""
+    if not headers:
+        return False
+    for key, value in headers.items():
+        if str(key).lower() == "cf-mitigated" and str(value or "").strip().lower() == "challenge":
+            return True
+    return False
 
 
 def _is_cloudflare_challenge(response):
     """Return True if an HTTP response is a Cloudflare challenge or block page."""
-    if response is None or response.status_code not in (403, 503):
+    if response is None:
         return False
-    if (response.headers.get("cf-mitigated") or "").lower() == "challenge":
+    if _has_cf_mitigated_challenge_header(getattr(response, "headers", None)):
         return True
+    if response.status_code not in (403, 503):
+        return False
     try:
         body = response.text or ""
     except Exception:
@@ -533,12 +584,20 @@ def solve_cloudflare_challenge(url):
     if not endpoint:
         raise CloudflareSolverError("CF_SOLVER_URL is not configured.")
 
+    parsed_endpoint = urlsplit(endpoint)
+    if parsed_endpoint.scheme not in ("http", "https") or not parsed_endpoint.netloc:
+        raise CloudflareSolverError(
+            "CF_SOLVER_URL must include an http:// or https:// scheme and host "
+            "(e.g. http://127.0.0.1:8191/v1)."
+        )
+
+    safe_endpoint = _redact_url(endpoint)
     payload = {
         "cmd": "request.get",
         "url": url,
         "maxTimeout": CF_SOLVER_TIMEOUT * 1000,
     }
-    logger.info(f"Requesting Cloudflare clearance for {url} via FlareSolverr at {endpoint}...")
+    logger.info(f"Requesting Cloudflare clearance for {url} via FlareSolverr at {safe_endpoint}...")
     try:
         response = requests.post(
             endpoint,
@@ -546,9 +605,9 @@ def solve_cloudflare_challenge(url):
             timeout=CF_SOLVER_TIMEOUT + CF_SOLVER_HTTP_TIMEOUT_MARGIN,
         )
     except requests.exceptions.Timeout as e:
-        raise CloudflareSolverError(f"FlareSolverr at {endpoint} timed out: {e}") from e
+        raise CloudflareSolverError(f"FlareSolverr at {safe_endpoint} timed out: {e}") from e
     except requests.exceptions.RequestException as e:
-        raise CloudflareSolverError(f"Could not reach FlareSolverr at {endpoint}: {e}") from e
+        raise CloudflareSolverError(f"Could not reach FlareSolverr at {safe_endpoint}: {e}") from e
 
     try:
         data = response.json()
@@ -571,10 +630,20 @@ def solve_cloudflare_challenge(url):
     if not isinstance(solution, dict):
         raise CloudflareSolverError("FlareSolverr response did not include a solution.")
 
+    solution_headers = solution.get("headers")
     html = solution.get("response") or ""
-    if _contains_cloudflare_challenge(html):
+    if (
+        (isinstance(solution_headers, dict) and _has_cf_mitigated_challenge_header(solution_headers))
+        or _contains_cloudflare_challenge(html)
+    ):
         raise CloudflareSolverError(
             "FlareSolverr returned a Cloudflare challenge page; the challenge was not solved."
+        )
+
+    solution_status = solution.get("status")
+    if isinstance(solution_status, int) and solution_status >= 400:
+        raise CloudflareSolverError(
+            f"FlareSolverr received HTTP {solution_status} from {url}."
         )
 
     cookies = [
@@ -601,10 +670,11 @@ def solve_cloudflare_challenge(url):
 def _apply_solver_result_to_session(session, result):
     """Copy FlareSolverr cookies and User-Agent into an LCG HTTP session."""
     for cookie in result["cookies"]:
+        raw_value = cookie.get("value")
         session.cookies.set(
             cookie["name"],
-            cookie.get("value", ""),
-            domain=cookie.get("domain", ""),
+            "" if raw_value is None else str(raw_value),
+            domain=cookie.get("domain") or "",
             path=cookie.get("path") or "/",
         )
     # Cloudflare binds cf_clearance to the User-Agent that solved the challenge.
@@ -654,7 +724,7 @@ def _fetch_lcg_login_page(session):
     return login_page_response.text
 
 
-def login_and_download_pull_list():
+def login_and_download_pull_list(is_dry_run=False):
     """
     Logs into League of Comic Geeks, downloads the pull list Excel file,
     and returns its path.
@@ -662,6 +732,9 @@ def login_and_download_pull_list():
     When CF_SOLVER_URL is set, the login page is loaded through FlareSolverr
     and the returned Cloudflare clearance cookies and User-Agent are reused for the
     login POST and Excel export download.
+
+    Args:
+        is_dry_run (bool, optional): If True, marks Discord notifications as dry runs.
 
     Returns:
         str or None: The path to the downloaded Excel file if successful, otherwise None.
@@ -672,6 +745,7 @@ def login_and_download_pull_list():
             title="Error: LCG Credentials Missing",
             description="LCG_USERNAME or LCG_PASSWORD not set. Cannot download pull list.",
             color=0xFF0000,
+            is_dry_run=is_dry_run,
         )
         return None
 
@@ -680,12 +754,9 @@ def login_and_download_pull_list():
     try:
         with _create_lcg_session() as session:
             login_page_html = _fetch_lcg_login_page(session)
+            csrf_token = _extract_csrf_token(login_page_html)
 
-            soup = BeautifulSoup(login_page_html, "html.parser")
-            csrf_token_tag = soup.find("input", {"name": "ci_csrf_token"})
-
-            if csrf_token_tag and "value" in csrf_token_tag.attrs:
-                csrf_token = csrf_token_tag["value"]
+            if csrf_token is not None:
                 logger.debug("Extracted CSRF token.")
             else:
                 logger.error(
@@ -696,6 +767,7 @@ def login_and_download_pull_list():
                     title="Error: LCG CSRF Token",
                     description="LCG CSRF token not found during login. Website structure might have changed.",
                     color=0xFF0000,
+                    is_dry_run=is_dry_run,
                 )
                 return None
 
@@ -727,7 +799,26 @@ def login_and_download_pull_list():
 
                 content_type = (excel_response.headers.get("content-type") or "").lower()
                 excel_content = excel_response.content or b""
-                if "text/html" in content_type and excel_content.lstrip().startswith(b"<"):
+                if not excel_content:
+                    logger.error(
+                        "LCG returned an empty response instead of the pull-list Excel export."
+                    )
+                    send_discord_notification(
+                        webhook_url=DISCORD_WEBHOOK_URL,
+                        title="Error: Excel Download Failed",
+                        description=(
+                            "LCG returned an empty response instead of the pull-list Excel export. "
+                            "The login session may have expired or been blocked."
+                        ),
+                        color=0xFF0000,
+                        is_dry_run=is_dry_run,
+                    )
+                    return None
+
+                leading_bytes = excel_content.lstrip()[:20].lower()
+                if "text/html" in content_type or leading_bytes.startswith(
+                    (b"<!doctype", b"<html")
+                ):
                     logger.error(
                         "LCG returned an HTML page instead of the pull-list Excel export."
                     )
@@ -739,6 +830,7 @@ def login_and_download_pull_list():
                             "The login session may have expired or been blocked."
                         ),
                         color=0xFF0000,
+                        is_dry_run=is_dry_run,
                     )
                     return None
 
@@ -758,6 +850,7 @@ def login_and_download_pull_list():
                         title="Error: Excel Download Failed",
                         description=f"Failed to download Excel file from LCG. Status code: {excel_response.status_code}",
                         color=0xFF0000,
+                        is_dry_run=is_dry_run,
                     )
                     return None
             else:
@@ -767,6 +860,7 @@ def login_and_download_pull_list():
                     title="Error: LCG Login Failed",
                     description="LCG login failed. Check username/password.",
                     color=0xFF0000,
+                    is_dry_run=is_dry_run,
                 )
                 return None
 
@@ -776,10 +870,11 @@ def login_and_download_pull_list():
             webhook_url=DISCORD_WEBHOOK_URL,
             title="Error: FlareSolverr Failed",
             description=(
-                f"FlareSolverr at CF_SOLVER_URL could not obtain LCG clearance: {e}\n\n"
+                f"{e}\n\n"
                 "Check that the FlareSolverr container is running and reachable."
             ),
             color=0xFF0000,
+            is_dry_run=is_dry_run,
         )
         return None
     except LCGCloudflareBlocked as e:
@@ -797,6 +892,7 @@ def login_and_download_pull_list():
                     "(no VPN container), or set LCG_IMPERSONATE=chrome with curl_cffi installed."
                 ),
                 color=0xFF0000,
+                is_dry_run=is_dry_run,
             )
         else:
             logger.error(
@@ -812,6 +908,7 @@ def login_and_download_pull_list():
                     "with --excel-file using a manually downloaded export."
                 ),
                 color=0xFF0000,
+                is_dry_run=is_dry_run,
             )
         return None
     except _lcg_request_exceptions() as e:
@@ -821,6 +918,7 @@ def login_and_download_pull_list():
             title="Error during LCG Interaction",
             description=f"A network or HTTP error occurred during LCG login/download: {e}",
             color=0xFF0000,
+            is_dry_run=is_dry_run,
         )
         return None
     except Exception as e:
@@ -832,6 +930,7 @@ def login_and_download_pull_list():
             title="Unexpected Error during LCG Interaction",
             description=f"An unexpected error occurred during LCG interaction: {e}",
             color=0xFF0000,
+            is_dry_run=is_dry_run,
         )
         return None
 
@@ -2398,10 +2497,14 @@ def main():
                     f"Provided Excel file '{args.excel_file}' was not found. "
                     "Falling back to a fresh LCG download."
                 )
-                pulled_comics_source_file = login_and_download_pull_list()
+                pulled_comics_source_file = login_and_download_pull_list(
+                    is_dry_run=args.dry_run
+                )
                 file_was_downloaded = bool(pulled_comics_source_file)
         else:
-            pulled_comics_source_file = login_and_download_pull_list()
+            pulled_comics_source_file = login_and_download_pull_list(
+                is_dry_run=args.dry_run
+            )
             file_was_downloaded = bool(pulled_comics_source_file)
 
         if pulled_comics_source_file:
