@@ -569,6 +569,18 @@ class TestLCGCloudflare(unittest.TestCase):
         self.assertIn("Firefox", result["user_agent"])
         self.assertIn("ci_csrf_token", result["html"])
 
+    def test_solved_page_with_background_cloudflare_script_is_accepted(self):
+        html = LOGIN_HTML.replace(
+            "</body>",
+            '<script src="/cdn-cgi/challenge-platform/scripts/jsd/main.js"></script></body>',
+        )
+        with (
+            patch.object(comicgrabr, "CF_SOLVER_URL", "http://127.0.0.1:8191/v1"),
+            patch.object(comicgrabr.requests, "post", return_value=_solver_ok_response(html=html)),
+        ):
+            result = comicgrabr.solve_cloudflare_challenge(comicgrabr.LOGIN_URL)
+        self.assertIn("ci_csrf_token", result["html"])
+
     def test_solve_cloudflare_challenge_errors(self):
         failures = [
             # Byparr: HTTP error with FastAPI `detail`

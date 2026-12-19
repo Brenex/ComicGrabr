@@ -456,11 +456,12 @@ def send_discord_notification(
 
 # --- League of Comic Geeks Interaction ---
 
-# Markers present in Cloudflare challenge/block pages
+# Markers present only in Cloudflare challenge/block pages. Do not match
+# `/cdn-cgi/challenge-platform/` alone: Cloudflare also injects a background
+# script from that path into normal, already-cleared pages.
 CLOUDFLARE_CHALLENGE_MARKERS = (
     "<title>Just a moment...</title>",
     "_cf_chl_opt",
-    "/cdn-cgi/challenge-platform/",
     "<title>Restricted</title>",
 )
 
